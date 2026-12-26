@@ -20,6 +20,9 @@ export function buildBalanceAdjustment(householdId: string, accountId: string, d
     .update(accounts)
     .set({
       balance: sql`${accounts.balance} + ${deltaStr}::numeric`,
+      availableCredit: sql`CASE WHEN ${accounts.type} = 'credit'
+        THEN COALESCE(${accounts.creditLimit}, 0) + (${accounts.balance} + ${deltaStr}::numeric)
+        ELSE ${accounts.availableCredit} END`,
       updatedAt: new Date(),
     })
     .where(and(eq(accounts.id, accountId), eq(accounts.householdId, householdId)));

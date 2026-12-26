@@ -1,21 +1,22 @@
 "use client";
 
 import { useState, useMemo, useEffect } from "react";
+import Link from "next/link";
 import {
   Plus, CreditCard, Banknote, User, Building2, Calendar, DollarSign,
-  CheckCircle2, AlertCircle, ArrowRight, ArrowDownRight, Clock,
-  FileSpreadsheet, ShieldAlert, Check, X, AlertTriangle, Wallet, Trash2, Pencil
+  CheckCircle2, AlertCircle, Clock, FileSpreadsheet, Check, X, Wallet, Trash2, Pencil
 } from "lucide-react";
 import { format, addMonths } from "date-fns";
 import { es } from "date-fns/locale";
 import { useToast } from "@/components/ui/ToastContext";
 import { getLoans, createLoan, updateLoan, registerLoanPayment, deleteLoan } from "@/lib/actions/businesses-projects-loans";
+import { payCreditCard } from "@/lib/actions/cards";
 import { getAccounts, createAccount, deleteAccount, updateAccount, getMembers } from "@/lib/actions/entities";
-import { createTransaction } from "@/lib/actions/transactions";
 import { formatMoney } from "@/lib/geo";
+import { getCreditCardState } from "@/lib/finance/money";
 import { useSafeBackdropClose } from "@/lib/useSafeBackdropClose";
 
-// ─── Types & Demo Data ─────────────────────────────────────────────────────────
+// ─── Types ────────────────────────────────────────────────────────────────────
 export interface LoanItem {
   id: string;
   name: string;
@@ -24,20 +25,27 @@ export interface LoanItem {
   borrowerName?: string | null;
   principalAmount: number;
   remainingBalance: number;
-  interestRate: number; // percentage e.g. 8.5
+  interestRate: number;
   interestType: "fixed" | "variable" | "none";
   monthlyPayment: number;
   startDate: Date;
   endDate: Date;
   currency: string;
   isActive?: boolean;
+  disburseAccountId?: string | null;
 }
 
 export interface CreditCardItem {
   id: string;
   name: string;
-  balance: number; // current debt
+  /** Balance contable real: < 0 deuda, = 0 al día, > 0 saldo a favor (P2) */
+  rawBalance: number;
+  /** Deuda actual (>= 0) */
+  balance: number;
+  /** Saldo a favor por sobrepago (>= 0, P2) */
+  surplus: number;
   creditLimit: number;
+  /** Disponible real = creditLimit + rawBalance */
   availableCredit: number;
   statementDay: number;
   paymentDueDay: number;
@@ -45,24 +53,37 @@ export interface CreditCardItem {
   currency: string;
 }
 
-const INITIAL_LOANS: LoanItem[] = [];
-
-const INITIAL_CARDS: CreditCardItem[] = [];
-
-const PAYING_ACCOUNTS = [
-  { id: "a1", name: "Cuenta Principal", balance: 0, currency: "DOP" },
-];
+function mapCreditCardAccount(c: any): CreditCardItem {
+  const st = getCreditCardState({ balance: c.balance, creditLimit: c.creditLimit });
+  return {
+    id: c.id,
+    name: c.name,
+    rawBalance: st.balanceCents / 100,
+    balance: st.debtCents / 100,
+    surplus: st.surplusCents / 100,
+    creditLimit: st.creditLimitCents / 100,
+    availableCredit: st.availableCents / 100,
+    statementDay: c.statementDay ?? 15,
+    paymentDueDay: c.paymentDueDay ?? 25,
+    minimumPayment: parseFloat(c.minimumPayment ?? "0"),
+    currency: c.currency ?? "DOP",
+  };
+}
 
 // ─── Modal: Nuevo / Editar Préstamo ───────────────────────────────────────────
 function LoanModal({
   onClose,
   onSave,
   members = [],
+  assetAccounts = [],
+  defaultCurrency = "DOP",
   initialData,
 }: {
   onClose: () => void;
   onSave: (loan: Partial<LoanItem>) => void;
   members?: Array<{ id: string; name: string }>;
+  assetAccounts?: Array<{ id: string; name: string; balance: number; currency?: string }>;
+  defaultCurrency?: string;
   initialData?: LoanItem | null;
 }) {
   const backdropProps = useSafeBackdropClose(onClose);
@@ -72,10 +93,11 @@ function LoanModal({
   const [borrowerName, setBorrowerName] = useState(initialData?.borrowerName ?? "");
   const [principal, setPrincipal] = useState(initialData ? String(initialData.principalAmount) : "");
   const [remainingBalance, setRemainingBalance] = useState(initialData ? String(initialData.remainingBalance) : "");
-  const [currency, setCurrency] = useState(initialData?.currency ?? "DOP");
-  const [rate, setRate] = useState(initialData ? String(initialData.interestRate) : "8.5");
+  const [currency, setCurrency] = useState(initialData?.currency ?? defaultCurrency);
+  const [rate, setRate] = useState(initialData ? String(initialData.interestRate) : "0");
   const [termMonths, setTermMonths] = useState("36");
   const [startDate, setStartDate] = useState(initialData ? format(initialData.startDate, "yyyy-MM-dd") : format(new Date(), "yyyy-MM-dd"));
+  const [disburseAccountId, setDisburseAccountId] = useState("");
 
   const calculatedPayment = useMemo(() => {
     const p = parseFloat(principal);
@@ -110,6 +132,7 @@ function LoanModal({
       startDate: start,
       endDate: end,
       currency,
+      disburseAccountId: !initialData && disburseAccountId ? disburseAccountId : null,
     });
     onClose();
   };
@@ -175,7 +198,7 @@ function LoanModal({
             ) : (
               <div className="form-group">
                 <label className="label">Nombre de la entidad / prestamista</label>
-                <input className="input" placeholder="Ej: BAC Credomatic, Familiar..." value={lenderName} onChange={e => setLenderName(e.target.value)} />
+                <input className="input" placeholder="Ej: Banco Popular, BHD, Familiar..." value={lenderName} onChange={e => setLenderName(e.target.value)} />
               </div>
             )}
 
@@ -213,11 +236,30 @@ function LoanModal({
               </div>
             </div>
 
+            {!initialData && assetAccounts.length > 0 && (
+              <div className="form-group">
+                <label className="label">Cuenta de desembolso (Opcional — si recibiste el dinero ahora)</label>
+                <select className="input" value={disburseAccountId} onChange={e => setDisburseAccountId(e.target.value)}>
+                  <option value="">No registrar desembolso (préstamo existente)</option>
+                  {assetAccounts.map(a => (
+                    <option key={a.id} value={a.id}>
+                      {a.name} (Saldo: {formatMoney(a.balance, a.currency || currency)})
+                    </option>
+                  ))}
+                </select>
+                {disburseAccountId && (
+                  <p style={{ fontSize: "0.72rem", color: "var(--text-secondary)", marginTop: 4 }}>
+                    El dinero entrará a la cuenta seleccionada como <strong>financiamiento</strong> (no se contabiliza como ingreso en el Estado de Resultados).
+                  </p>
+                )}
+              </div>
+            )}
+
             {calculatedPayment > 0 && (
               <div style={{ padding: "0.875rem", background: "var(--bg-active)", borderRadius: "var(--radius-md)", border: "1px solid var(--border-subtle)", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                 <span style={{ fontSize: "0.8125rem", color: "var(--text-secondary)" }}>Cuota mensual estimada:</span>
                 <span style={{ fontSize: "1.125rem", fontWeight: 800, color: "var(--color-income)" }}>
-                  ${calculatedPayment.toFixed(2)} / mes
+                  {formatMoney(calculatedPayment, currency)} / mes
                 </span>
               </div>
             )}
@@ -238,48 +280,48 @@ function LoanModal({
 function CardModal({
   onClose,
   onSave,
+  defaultCurrency = "DOP",
   initialData,
 }: {
   onClose: () => void;
   onSave: (card: Partial<CreditCardItem>) => void;
+  defaultCurrency?: string;
   initialData?: CreditCardItem | null;
 }) {
   const backdropProps = useSafeBackdropClose(onClose);
   const [name, setName] = useState(initialData?.name ?? "");
-  const [creditLimit, setCreditLimit] = useState(initialData ? String(initialData.creditLimit) : "5000");
-  const [balance, setBalance] = useState(initialData ? String(initialData.balance) : "0");
+  const [creditLimit, setCreditLimit] = useState(initialData ? String(initialData.creditLimit) : "10000");
+  const [debt, setDebt] = useState(initialData ? String(initialData.balance) : "0");
   const [statementDay, setStatementDay] = useState(initialData?.statementDay ? String(initialData.statementDay) : "15");
   const [paymentDueDay, setPaymentDueDay] = useState(initialData?.paymentDueDay ? String(initialData.paymentDueDay) : "25");
-  const [minimumPayment, setMinimumPayment] = useState(initialData?.minimumPayment ? String(initialData.minimumPayment) : "50");
-  const [currency, setCurrency] = useState(initialData?.currency ?? "USD");
+  const [minimumPayment, setMinimumPayment] = useState(initialData?.minimumPayment ? String(initialData.minimumPayment) : "0");
+  const [currency, setCurrency] = useState(initialData?.currency ?? defaultCurrency);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim()) return;
 
-    const limit = parseFloat(creditLimit) || 0;
-    const debt = parseFloat(balance) || 0;
+    const limitNum = Math.max(0, parseFloat(creditLimit) || 0);
+    const debtNum = Math.max(0, parseFloat(debt) || 0);
 
     onSave({
       id: initialData?.id,
       name: name.trim(),
-      creditLimit: limit,
-      balance: debt,
-      availableCredit: Math.max(0, limit - debt),
+      creditLimit: limitNum,
+      balance: debtNum,
+      rawBalance: -debtNum,
+      surplus: 0,
+      availableCredit: Math.max(0, limitNum - debtNum),
       statementDay: parseInt(statementDay, 10) || 15,
       paymentDueDay: parseInt(paymentDueDay, 10) || 25,
-      minimumPayment: parseFloat(minimumPayment) || 50,
+      minimumPayment: Math.max(0, parseFloat(minimumPayment) || 0),
       currency,
     });
     onClose();
   };
 
   return (
-    <div
-      className="overlay"
-      style={{ display: "flex", alignItems: "center", justifyContent: "center" }}
-      {...backdropProps}
-    >
+    <div className="overlay" style={{ display: "flex", alignItems: "center", justifyContent: "center" }} {...backdropProps}>
       <div className="modal" style={{ width: "min(500px, 95vw)" }}>
         <div className="modal-header">
           <h2 style={{ fontWeight: 700, fontSize: "1.0625rem" }}>
@@ -294,104 +336,94 @@ function CardModal({
               <input
                 className="input"
                 required
-                placeholder="Ej: Visa Platinum BAC, Mastercard Oro..."
+                placeholder="Ej: Tarjeta Amarilla Belki, Visa Platinum..."
                 value={name}
                 onChange={e => setName(e.target.value)}
               />
             </div>
 
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0.75rem" }}>
+            <div style={{ display: "grid", gridTemplateColumns: initialData ? "1fr" : "1fr 1fr", gap: "0.75rem" }}>
               <div className="form-group">
-                <label className="label">
-                  <DollarSign size={12} style={{ display: "inline" }} />
-                  Límite de Crédito *
-                </label>
+                <label className="label">Límite de crédito (del banco)</label>
                 <input
                   className="input"
                   type="number"
                   step="0.01"
+                  min="0"
                   required
-                  placeholder="5000.00"
                   value={creditLimit}
                   onChange={e => setCreditLimit(e.target.value)}
                 />
               </div>
-              <div className="form-group">
-                <label className="label">Deuda Actual / Saldo al corte</label>
-                <input
-                  className="input"
-                  type="number"
-                  step="0.01"
-                  placeholder="0.00"
-                  value={balance}
-                  onChange={e => setBalance(e.target.value)}
-                />
-              </div>
+              {!initialData && (
+                <div className="form-group">
+                  <label className="label">Deuda actual (0 si está al día)</label>
+                  <input
+                    className="input"
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    value={debt}
+                    onChange={e => setDebt(e.target.value)}
+                  />
+                </div>
+              )}
             </div>
+            {initialData && (
+              <p style={{ fontSize: "0.73rem", color: "var(--text-tertiary)", marginTop: "-0.35rem" }}>
+                El disponible se recalcula automáticamente con tus compras y pagos. Para corregir la deuda manualmente usa <strong>Cuentas → Ajustar</strong>.
+              </p>
+            )}
 
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0.75rem" }}>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "0.75rem" }}>
               <div className="form-group">
-                <label className="label">
-                  <Clock size={12} style={{ display: "inline", marginRight: 4 }} />
-                  Día de Corte (1-31)
-                </label>
+                <label className="label">Día de corte</label>
                 <input
                   className="input"
                   type="number"
                   min="1"
                   max="31"
-                  required
-                  placeholder="15"
                   value={statementDay}
                   onChange={e => setStatementDay(e.target.value)}
                 />
               </div>
               <div className="form-group">
-                <label className="label">
-                  <AlertCircle size={12} style={{ display: "inline", marginRight: 4 }} />
-                  Fecha Límite de Pago (Día)
-                </label>
+                <label className="label">Día límite pago</label>
                 <input
                   className="input"
                   type="number"
                   min="1"
                   max="31"
-                  required
-                  placeholder="25"
                   value={paymentDueDay}
                   onChange={e => setPaymentDueDay(e.target.value)}
                 />
               </div>
-            </div>
-
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0.75rem" }}>
               <div className="form-group">
-                <label className="label">Pago Mínimo Estimado ($)</label>
+                <label className="label">Pago mínimo</label>
                 <input
                   className="input"
                   type="number"
                   step="0.01"
-                  placeholder="50.00"
+                  min="0"
                   value={minimumPayment}
                   onChange={e => setMinimumPayment(e.target.value)}
                 />
               </div>
-              <div className="form-group">
-                <label className="label">Moneda</label>
-                <select className="input" value={currency} onChange={e => setCurrency(e.target.value)}>
-                  <option value="DOP">DOP (RD$)</option>
-                  <option value="USD">USD ($)</option>
-                  <option value="EUR">EUR (€)</option>
-                  <option value="MXN">MXN ($)</option>
-                </select>
-              </div>
+            </div>
+
+            <div className="form-group">
+              <label className="label">Moneda</label>
+              <select className="input" value={currency} onChange={e => setCurrency(e.target.value)}>
+                <option value="DOP">DOP (RD$)</option>
+                <option value="USD">USD ($)</option>
+                <option value="EUR">EUR (€)</option>
+              </select>
             </div>
           </div>
           <div className="modal-footer">
             <button type="button" className="btn btn-secondary" onClick={onClose}>Cancelar</button>
-            <button type="submit" className="btn btn-primary" style={{ gap: "0.375rem" }}>
-              <Check size={15} />
-              {initialData ? "Actualizar Tarjeta" : "Guardar Tarjeta"}
+            <button type="submit" className="btn btn-primary">
+              <Check size={15} /> {initialData ? "Actualizar Tarjeta" : "Guardar Tarjeta"}
             </button>
           </div>
         </form>
@@ -409,24 +441,37 @@ function PayLoanModal({
 }: {
   loan: LoanItem;
   onClose: () => void;
-  onPay: (loanId: string, amount: number, accountId: string) => void;
+  onPay: (loanId: string, amount: number, principalPaid: number, interestPaid: number, accountId: string) => void;
   accounts?: Array<{ id: string; name: string; balance: number; currency?: string }>;
 }) {
   const backdropProps = useSafeBackdropClose(onClose);
-  const [amount, setAmount] = useState(String(loan.monthlyPayment.toFixed(2)));
+  const suggestedInterest = useMemo(() => {
+    const monthlyRate = (loan.interestRate || 0) / 100 / 12;
+    return Number((loan.remainingBalance * monthlyRate).toFixed(2));
+  }, [loan.remainingBalance, loan.interestRate]);
+  const initialTotal = loan.monthlyPayment > 0 ? loan.monthlyPayment : loan.remainingBalance;
+  const initialPrincipal = Math.max(0, Number((initialTotal - suggestedInterest).toFixed(2)));
+
+  const [principalPaid, setPrincipalPaid] = useState(String(initialPrincipal.toFixed(2)));
+  const [interestPaid, setInterestPaid] = useState(String(suggestedInterest.toFixed(2)));
   const [accountId, setAccountId] = useState(accounts[0]?.id || "");
+
+  const numPrincipal = Math.max(0, parseFloat(principalPaid) || 0);
+  const numInterest = Math.max(0, parseFloat(interestPaid) || 0);
+  const totalAmount = Number((numPrincipal + numInterest).toFixed(2));
+  const selectedAcc = accounts.find(a => a.id === accountId);
+  const insufficient = selectedAcc ? totalAmount > selectedAcc.balance : true;
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const num = parseFloat(amount);
-    if (!num || num <= 0) return;
-    onPay(loan.id, num, accountId);
+    if (!accountId || totalAmount <= 0 || insufficient) return;
+    onPay(loan.id, totalAmount, numPrincipal, numInterest, accountId);
     onClose();
   };
 
   return (
     <div className="overlay" style={{ display: "flex", alignItems: "center", justifyContent: "center" }} {...backdropProps}>
-      <div className="modal" style={{ width: "min(460px, 95vw)" }}>
+      <div className="modal" style={{ width: "min(480px, 95vw)" }}>
         <div className="modal-header">
           <h2 style={{ fontWeight: 700, fontSize: "1.0625rem" }}>Registrar Pago: {loan.name}</h2>
           <button className="btn btn-ghost btn-icon" onClick={onClose}><X size={18} /></button>
@@ -434,32 +479,69 @@ function PayLoanModal({
         <form onSubmit={handleSubmit}>
           <div className="modal-body" style={{ display: "flex", flexDirection: "column", gap: "1rem" }}>
             <div className="form-group">
-              <label className="label">Cuenta de débito</label>
-              <select className="input" value={accountId} onChange={e => setAccountId(e.target.value)}>
-                {accounts.map(a => (
-                  <option key={a.id} value={a.id}>{a.name} (Saldo: {formatMoney(a.balance, a.currency || loan.currency || "DOP")})</option>
-                ))}
+              <label className="label">Cuenta de débito *</label>
+              <select className="input" required value={accountId} onChange={e => setAccountId(e.target.value)}>
+                {accounts.length === 0 ? (
+                  <option value="">No hay cuentas con fondos disponibles</option>
+                ) : (
+                  accounts.map(a => (
+                    <option key={a.id} value={a.id}>{a.name} (Saldo: {formatMoney(a.balance, a.currency || loan.currency || "DOP")})</option>
+                  ))
+                )}
               </select>
             </div>
-            <div className="form-group">
-              <label className="label">Monto del abono</label>
-              <input
-                className="input"
-                type="number"
-                step="0.01"
-                required
-                value={amount}
-                onChange={e => setAmount(e.target.value)}
-              />
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0.75rem" }}>
+              <div className="form-group">
+                <label className="label">Abono a Capital</label>
+                <input
+                  className="input"
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  required
+                  value={principalPaid}
+                  onChange={e => setPrincipalPaid(e.target.value)}
+                />
+              </div>
+              <div className="form-group">
+                <label className="label">Interés (Gasto P&L)</label>
+                <input
+                  className="input"
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  required
+                  value={interestPaid}
+                  onChange={e => setInterestPaid(e.target.value)}
+                />
+              </div>
             </div>
+            <div style={{ background: "var(--bg-active)", padding: "0.75rem 1rem", borderRadius: "var(--radius-md)", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <span style={{ fontSize: "0.8125rem", color: "var(--text-secondary)" }}>Total a debitar de cuenta:</span>
+              <strong style={{ fontSize: "1.0625rem", color: "var(--text-primary)" }}>
+                {formatMoney(totalAmount, loan.currency || "DOP")}
+              </strong>
+            </div>
+
+            {insufficient && selectedAcc && (
+              <div style={{ padding: "0.75rem", borderRadius: "var(--radius-md)", background: "var(--color-expense-dim)", border: "1px solid var(--color-expense)", fontSize: "0.78rem", color: "var(--color-expense)" }}>
+                <strong>Balance insuficiente:</strong> "{selectedAcc.name}" posee {formatMoney(selectedAcc.balance, selectedAcc.currency || loan.currency || "DOP")} y se requieren {formatMoney(totalAmount, loan.currency || "DOP")}. Registre primero el ingreso o la transferencia hacia esta cuenta.{" "}
+                <Link href="/dashboard/transactions" style={{ textDecoration: "underline", fontWeight: 700, color: "inherit" }}>
+                  Ir a Transacciones
+                </Link>
+              </div>
+            )}
+
             <p style={{ fontSize: "0.75rem", color: "var(--text-secondary)" }}>
               Saldo actual adeudado: <strong>{formatMoney(loan.remainingBalance, loan.currency || "DOP")}</strong>.
-              Este pago se descontará de la deuda y generará automáticamente un egreso en la cuenta seleccionada.
+              El capital ({formatMoney(numPrincipal, loan.currency || "DOP")}) reduce la deuda y solo el interés ({formatMoney(numInterest, loan.currency || "DOP")}) cuenta como gasto.
             </p>
           </div>
           <div className="modal-footer">
             <button type="button" className="btn btn-secondary" onClick={onClose}>Cancelar</button>
-            <button type="submit" className="btn btn-primary"><Check size={15} /> Confirmar Pago</button>
+            <button type="submit" className="btn btn-primary" disabled={!accountId || totalAmount <= 0 || insufficient}>
+              <Check size={15} /> Confirmar Pago ({formatMoney(totalAmount, loan.currency || "DOP")})
+            </button>
           </div>
         </form>
       </div>
@@ -480,53 +562,76 @@ function PayCardModal({
   accounts?: Array<{ id: string; name: string; balance: number; currency?: string }>;
 }) {
   const backdropProps = useSafeBackdropClose(onClose);
-  const [payType, setPayType] = useState<"total" | "minimum" | "custom">("total");
+  const [payType, setPayType] = useState<"total" | "minimum" | "custom">(card.balance > 0 ? "total" : "custom");
   const [customAmount, setCustomAmount] = useState("");
   const [accountId, setAccountId] = useState(accounts[0]?.id || "");
 
-  const finalAmount = payType === "total" ? card.balance : payType === "minimum" ? card.minimumPayment : parseFloat(customAmount) || 0;
+  const finalAmount =
+    payType === "total"
+      ? card.balance
+      : payType === "minimum"
+        ? Math.min(card.minimumPayment, card.balance > 0 ? card.balance : card.minimumPayment)
+        : Math.max(0, parseFloat(customAmount) || 0);
+
+  const selectedAcc = accounts.find(a => a.id === accountId);
+  const insufficient = selectedAcc ? finalAmount > selectedAcc.balance : true;
+  // P2: sobrepago permitido — mostrar saldo a favor resultante
+  const surplusAfterPay =
+    finalAmount > card.balance ? card.surplus + (finalAmount - card.balance) : 0;
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (finalAmount <= 0) return;
+    if (!accountId || finalAmount <= 0 || insufficient) return;
     onPay(card.id, finalAmount, accountId);
     onClose();
   };
 
   return (
     <div className="overlay" style={{ display: "flex", alignItems: "center", justifyContent: "center" }} {...backdropProps}>
-      <div className="modal" style={{ width: "min(480px, 95vw)" }}>
+      <div className="modal" style={{ width: "min(500px, 95vw)" }}>
         <div className="modal-header">
-          <h2 style={{ fontWeight: 700, fontSize: "1.0625rem" }}>Pagar Tarjeta: {card.name}</h2>
+          <div>
+            <h2 style={{ fontWeight: 700, fontSize: "1.0625rem" }}>Pagar Tarjeta: {card.name}</h2>
+            <p style={{ fontSize: "0.75rem", color: "var(--text-secondary)" }}>
+              Deuda: {formatMoney(card.balance, card.currency)} · Disponible: {formatMoney(card.availableCredit, card.currency)}
+              {card.surplus > 0 ? ` · Saldo a favor: ${formatMoney(card.surplus, card.currency)}` : ""}
+            </p>
+          </div>
           <button className="btn btn-ghost btn-icon" onClick={onClose}><X size={18} /></button>
         </div>
         <form onSubmit={handleSubmit}>
           <div className="modal-body" style={{ display: "flex", flexDirection: "column", gap: "1rem" }}>
             <div className="form-group">
-              <label className="label">Cuenta de origen</label>
-              <select className="input" value={accountId} onChange={e => setAccountId(e.target.value)}>
-                {accounts.map(a => (
-                  <option key={a.id} value={a.id}>{a.name} (Saldo: {formatMoney(a.balance, a.currency || card.currency || "DOP")})</option>
-                ))}
+              <label className="label">Cuenta de origen (efectivo / banco) *</label>
+              <select className="input" required value={accountId} onChange={e => setAccountId(e.target.value)}>
+                {accounts.length === 0 ? (
+                  <option value="">No hay cuentas bancarias/efectivo</option>
+                ) : (
+                  accounts.map(a => (
+                    <option key={a.id} value={a.id}>{a.name} (Saldo: {formatMoney(a.balance, a.currency || card.currency || "DOP")})</option>
+                  ))
+                )}
               </select>
             </div>
 
             <div className="form-group">
-              <label className="label">Monto a abonar</label>
+              <label className="label">Monto a pagar</label>
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "0.5rem" }}>
                 <button
                   type="button"
                   onClick={() => setPayType("total")}
                   className={`btn btn-sm ${payType === "total" ? "btn-primary" : "btn-secondary"}`}
                   style={{ fontSize: "0.75rem" }}
+                  disabled={card.balance <= 0}
                 >
-                  Saldo al corte ({formatMoney(card.balance, card.currency || "DOP")})
+                  Deuda total ({formatMoney(card.balance, card.currency || "DOP")})
                 </button>
                 <button
                   type="button"
                   onClick={() => setPayType("minimum")}
                   className={`btn btn-sm ${payType === "minimum" ? "btn-primary" : "btn-secondary"}`}
                   style={{ fontSize: "0.75rem" }}
+                  disabled={card.minimumPayment <= 0}
                 >
                   Mínimo ({formatMoney(card.minimumPayment, card.currency || "DOP")})
                 </button>
@@ -543,11 +648,12 @@ function PayCardModal({
 
             {payType === "custom" && (
               <div className="form-group">
-                <label className="label">Monto personalizado ($)</label>
+                <label className="label">Monto personalizado</label>
                 <input
                   className="input"
                   type="number"
                   step="0.01"
+                  min="0.01"
                   required
                   placeholder="0.00"
                   value={customAmount}
@@ -555,10 +661,29 @@ function PayCardModal({
                 />
               </div>
             )}
+
+            {insufficient && selectedAcc && finalAmount > 0 && (
+              <div style={{ padding: "0.75rem", borderRadius: "var(--radius-md)", background: "var(--color-expense-dim)", border: "1px solid var(--color-expense)", fontSize: "0.78rem", color: "var(--color-expense)" }}>
+                <strong>Balance insuficiente:</strong> "{selectedAcc.name}" posee {formatMoney(selectedAcc.balance, selectedAcc.currency || card.currency || "DOP")} y se requieren {formatMoney(finalAmount, card.currency || "DOP")}. Registre primero el ingreso o la transferencia hacia esta cuenta.{" "}
+                <Link href="/dashboard/transactions" style={{ textDecoration: "underline", fontWeight: 700, color: "inherit" }}>
+                  Ir a Transacciones
+                </Link>
+              </div>
+            )}
+
+            {!insufficient && surplusAfterPay > 0 && finalAmount > 0 && (
+              <div style={{ padding: "0.75rem", borderRadius: "var(--radius-md)", background: "var(--color-income-dim)", border: "1px solid var(--color-income)", fontSize: "0.78rem", color: "var(--color-income)" }}>
+                <strong>Sobrepago permitido:</strong> este pago supera la deuda actual. Quedará un <strong>saldo a favor de {formatMoney(surplusAfterPay, card.currency || "DOP")}</strong> y su crédito disponible será {formatMoney(card.creditLimit + surplusAfterPay, card.currency || "DOP")}.
+              </div>
+            )}
+
+            <p style={{ fontSize: "0.73rem", color: "var(--text-tertiary)" }}>
+              Se registra en Transacciones como salida de caja de "{selectedAcc?.name || "la cuenta"}" (Pago de Tarjeta / Deuda) sin duplicar gastos en el Estado de Resultados.
+            </p>
           </div>
           <div className="modal-footer">
             <button type="button" className="btn btn-secondary" onClick={onClose}>Cancelar</button>
-            <button type="submit" className="btn btn-primary">
+            <button type="submit" className="btn btn-primary" disabled={!accountId || finalAmount <= 0 || insufficient}>
               <Check size={15} /> Pagar {formatMoney(finalAmount, card.currency || "DOP")}
             </button>
           </div>
@@ -581,22 +706,15 @@ function AmortizationTableModal({
     const list = [];
     let balance = loan.principalAmount;
     const monthlyRate = (loan.interestRate || 0) / 100 / 12;
-    const payment = loan.monthlyPayment;
+    const payment = loan.monthlyPayment > 0 ? loan.monthlyPayment : loan.principalAmount;
 
-    for (let i = 1; i <= 24 && balance > 0.01; i++) {
+    for (let i = 1; i <= 360 && balance > 0.01; i++) {
       const interest = balance * monthlyRate;
       const principalPaid = Math.min(balance, payment - interest);
+      if (principalPaid <= 0) break;
       balance = Math.max(0, balance - principalPaid);
       const dueDate = addMonths(loan.startDate, i);
-
-      list.push({
-        installment: i,
-        date: dueDate,
-        payment,
-        principalPaid,
-        interest,
-        remainingBalance: balance,
-      });
+      list.push({ installment: i, date: dueDate, payment: principalPaid + interest, principalPaid, interest, remainingBalance: balance });
     }
     return list;
   }, [loan]);
@@ -633,10 +751,10 @@ function AmortizationTableModal({
                     <td style={{ fontSize: "0.8125rem", color: "var(--text-secondary)" }}>
                       {format(row.date, "dd MMM yyyy", { locale: es })}
                     </td>
-                    <td style={{ textAlign: "right", fontWeight: 600 }}>${row.payment.toFixed(2)}</td>
-                    <td style={{ textAlign: "right", color: "var(--color-income)" }}>${row.principalPaid.toFixed(2)}</td>
-                    <td style={{ textAlign: "right", color: "var(--color-expense)" }}>${row.interest.toFixed(2)}</td>
-                    <td style={{ textAlign: "right", fontWeight: 700 }}>${row.remainingBalance.toFixed(2)}</td>
+                    <td style={{ textAlign: "right", fontWeight: 600 }}>{formatMoney(row.payment, loan.currency)}</td>
+                    <td style={{ textAlign: "right", color: "var(--color-income)" }}>{formatMoney(row.principalPaid, loan.currency)}</td>
+                    <td style={{ textAlign: "right", color: "var(--color-expense)" }}>{formatMoney(row.interest, loan.currency)}</td>
+                    <td style={{ textAlign: "right", fontWeight: 700 }}>{formatMoney(row.remainingBalance, loan.currency)}</td>
                   </tr>
                 ))}
               </tbody>
@@ -655,6 +773,7 @@ interface LoansClientProps {
   initialLoans?: any[];
   initialAccounts?: any[];
   initialMembers?: any[];
+  defaultCurrency?: string;
 }
 
 // ─── Main Component ────────────────────────────────────────────────────────────
@@ -662,6 +781,7 @@ export function LoansClient({
   initialLoans,
   initialAccounts,
   initialMembers,
+  defaultCurrency = "DOP",
 }: LoansClientProps = {}) {
   const toast = useToast();
   const [tab, setTab] = useState<"loans" | "cards">("loans");
@@ -680,42 +800,27 @@ export function LoansClient({
         monthlyPayment: parseFloat(l.monthlyPayment ?? "0"),
         startDate: new Date(l.startDate),
         endDate: l.endDate ? new Date(l.endDate) : new Date(l.startDate),
-        currency: l.currency ?? "USD",
+        currency: l.currency ?? defaultCurrency,
         isActive: l.isActive !== false,
       }));
     }
-    return INITIAL_LOANS;
+    return [];
   });
   const [cards, setCards] = useState<CreditCardItem[]>(() => {
     if (initialAccounts) {
-      const creditAccounts = initialAccounts.filter((a: any) => a.type === "credit");
-      return creditAccounts.map((c: any) => {
-        const limit = parseFloat(c.creditLimit ?? "5000");
-        const rawBal = parseFloat(c.balance ?? "0");
-        const debt = rawBal < 0 ? Math.abs(rawBal) : (rawBal > 0 ? rawBal : 0);
-        return {
-          id: c.id,
-          name: c.name,
-          balance: debt,
-          creditLimit: limit,
-          availableCredit: parseFloat(c.availableCredit ?? String(Math.max(0, limit - debt))),
-          statementDay: c.statementDay ?? 15,
-          paymentDueDay: c.paymentDueDay ?? 25,
-          minimumPayment: parseFloat(c.minimumPayment ?? "50"),
-          currency: c.currency ?? "DOP",
-        };
-      });
+      return initialAccounts.filter((a: any) => a.type === "credit").map(mapCreditCardAccount);
     }
-    return INITIAL_CARDS;
+    return [];
   });
-  const [payingAccounts, setPayingAccounts] = useState<Array<{ id: string; name: string; balance: number }>>(() => {
+  const [payingAccounts, setPayingAccounts] = useState<Array<{ id: string; name: string; balance: number; currency?: string }>>(() => {
     if (initialAccounts) {
       return initialAccounts
-        .filter((a: any) => a.isActive !== false)
+        .filter((a: any) => a.isActive !== false && a.type !== "credit")
         .map((a: any) => ({
           id: a.id,
           name: a.name,
           balance: parseFloat(a.balance ?? "0"),
+          currency: a.currency ?? defaultCurrency,
         }));
     }
     return [];
@@ -726,7 +831,6 @@ export function LoansClient({
     }
     return [];
   });
-  const [loading, setLoading] = useState(initialLoans === undefined);
   const [showNewLoanModal, setShowNewLoanModal] = useState(false);
   const [showNewCardModal, setShowNewCardModal] = useState(false);
   const [editingLoan, setEditingLoan] = useState<LoanItem | null>(null);
@@ -737,7 +841,6 @@ export function LoansClient({
 
   const loadData = async () => {
     try {
-      setLoading(true);
       const [dbLoans, dbAccounts, dbMembers] = await Promise.all([
         getLoans(),
         getAccounts(),
@@ -758,31 +861,12 @@ export function LoansClient({
           monthlyPayment: parseFloat(l.monthlyPayment ?? "0"),
           startDate: new Date(l.startDate),
           endDate: l.endDate ? new Date(l.endDate) : new Date(l.startDate),
-          currency: l.currency ?? "USD",
+          currency: l.currency ?? defaultCurrency,
           isActive: l.isActive !== false,
         }))
       );
 
-      const creditAccounts = dbAccounts.filter((a: any) => a.type === "credit");
-      setCards(
-        creditAccounts.map((c: any) => {
-          const limit = parseFloat(c.creditLimit ?? "5000");
-          const rawBal = parseFloat(c.balance ?? "0");
-          // Para tarjetas de crédito, un saldo negativo en contabilidad representa deuda adeudada
-          const debt = rawBal < 0 ? Math.abs(rawBal) : (rawBal > 0 ? rawBal : 0);
-          return {
-            id: c.id,
-            name: c.name,
-            balance: debt,
-            creditLimit: limit,
-            availableCredit: parseFloat(c.availableCredit ?? String(Math.max(0, limit - debt))),
-            statementDay: c.statementDay ?? 15,
-            paymentDueDay: c.paymentDueDay ?? 25,
-            minimumPayment: parseFloat(c.minimumPayment ?? "50"),
-            currency: c.currency ?? "DOP",
-          };
-        })
-      );
+      setCards(dbAccounts.filter((a: any) => a.type === "credit").map(mapCreditCardAccount));
 
       setPayingAccounts(
         dbAccounts
@@ -791,14 +875,13 @@ export function LoansClient({
             id: a.id,
             name: a.name,
             balance: parseFloat(a.balance ?? "0"),
+            currency: a.currency ?? defaultCurrency,
           }))
       );
 
       setMembers(dbMembers.map((m: any) => ({ id: m.id, name: m.displayName })));
     } catch (err: any) {
       console.error(err);
-    } finally {
-      setLoading(false);
     }
   };
 
@@ -808,24 +891,16 @@ export function LoansClient({
     }
   }, []);
 
-  const fmt = (n: number | string, currency = "DOP") => {
-    return formatMoney(n, currency);
-  };
+  const fmt = (n: number | string, currency = defaultCurrency) => formatMoney(n, currency);
 
   const [loanStatusFilter, setLoanStatusFilter] = useState<"active" | "settled">("active");
-
-  const activeLoans = useMemo(() => {
-    return loans.filter(l => l.remainingBalance > 0.01 && l.isActive !== false);
-  }, [loans]);
-
-  const settledLoans = useMemo(() => {
-    return loans.filter(l => l.remainingBalance <= 0.01 || l.isActive === false);
-  }, [loans]);
-
+  const activeLoans = useMemo(() => loans.filter(l => l.remainingBalance > 0.01 && l.isActive !== false), [loans]);
+  const settledLoans = useMemo(() => loans.filter(l => l.remainingBalance <= 0.01 || l.isActive === false), [loans]);
   const displayedLoans = loanStatusFilter === "active" ? activeLoans : settledLoans;
 
   const totalLoanDebt = activeLoans.reduce((sum, l) => sum + l.remainingBalance, 0);
   const totalCardDebt = cards.reduce((sum, c) => sum + c.balance, 0);
+  const totalCardSurplus = cards.reduce((sum, c) => sum + c.surplus, 0);
   const totalCombinedDebt = totalLoanDebt + totalCardDebt;
 
   const handleSaveLoan = async (loanData: Partial<LoanItem>) => {
@@ -847,7 +922,7 @@ export function LoansClient({
           monthlyPayment: loanData.monthlyPayment,
           startDate: loanData.startDate ? loanData.startDate.toISOString().split("T")[0] : new Date().toISOString().split("T")[0],
           endDate: loanData.endDate ? loanData.endDate.toISOString().split("T")[0] : null,
-          currency: loanData.currency || "USD",
+          currency: loanData.currency || defaultCurrency,
         });
         toast.success("Préstamo actualizado exitosamente");
       } else {
@@ -863,7 +938,9 @@ export function LoansClient({
           monthlyPayment: loanData.monthlyPayment,
           startDate: loanData.startDate ? loanData.startDate.toISOString().split("T")[0] : new Date().toISOString().split("T")[0],
           endDate: loanData.endDate ? loanData.endDate.toISOString().split("T")[0] : undefined,
-          currency: loanData.currency || "USD",
+          currency: loanData.currency || defaultCurrency,
+          accountId: loanData.disburseAccountId || undefined,
+          disburseToAccount: Boolean(loanData.disburseAccountId),
         });
         toast.success("Préstamo registrado exitosamente");
       }
@@ -880,20 +957,20 @@ export function LoansClient({
       if (cardData.id) {
         await updateAccount(cardData.id, {
           name: cardData.name!,
-          balance: cardData.balance || 0,
           creditLimit: cardData.creditLimit,
           statementDay: cardData.statementDay,
           paymentDueDay: cardData.paymentDueDay,
           minimumPayment: cardData.minimumPayment,
-          currency: cardData.currency || "USD",
+          currency: cardData.currency || defaultCurrency,
         });
         toast.success(`Tarjeta "${cardData.name}" actualizada exitosamente`);
       } else {
         await createAccount({
           name: cardData.name!,
           type: "credit",
-          balance: cardData.balance || 0,
-          currency: cardData.currency || "USD",
+          balance: 0,
+          initialDebt: Math.max(0, cardData.balance || 0),
+          currency: cardData.currency || defaultCurrency,
           creditLimit: cardData.creditLimit,
           statementDay: cardData.statementDay,
           paymentDueDay: cardData.paymentDueDay,
@@ -909,18 +986,24 @@ export function LoansClient({
     }
   };
 
-  const handlePayLoan = async (loanId: string, amount: number, accountId: string) => {
+  const handlePayLoan = async (
+    loanId: string,
+    amount: number,
+    principalPaid: number,
+    interestPaid: number,
+    accountId: string
+  ) => {
     try {
       const loan = loans.find(l => l.id === loanId);
-      const isSettling = loan ? (loan.remainingBalance - amount <= 0.01) : false;
+      const isSettling = loan ? (loan.remainingBalance - principalPaid <= 0.01) : false;
 
       const res = await registerLoanPayment(loanId, {
         amount,
-        principalPaid: amount,
-        interestPaid: 0,
+        principalPaid,
+        interestPaid,
         date: new Date().toISOString().split("T")[0],
         notes: isSettling ? "Pago final - Préstamo saldado" : "Abono cuota préstamo",
-        accountId: accountId || undefined,
+        accountId,
       });
 
       if (res && !res.success) {
@@ -928,9 +1011,9 @@ export function LoansClient({
       }
 
       if (isSettling) {
-        toast.success(`¡Préstamo "${loan?.name}" saldado por completo! Ha sido retirado de préstamos activos.`);
+        toast.success(`¡Préstamo "${loan?.name}" saldado por completo!`);
       } else {
-        toast.success(`Abono de RD$ ${amount.toLocaleString("es-DO", { minimumFractionDigits: 2 })} registrado al préstamo`);
+        toast.success(`Pago de ${formatMoney(amount, loan?.currency || defaultCurrency)} registrado (Capital: ${formatMoney(principalPaid, loan?.currency || defaultCurrency)}, Interés: ${formatMoney(interestPaid, loan?.currency || defaultCurrency)})`);
       }
       await loadData();
     } catch (err: any) {
@@ -943,22 +1026,24 @@ export function LoansClient({
       const card = cards.find(c => c.id === cardId);
       if (!card) throw new Error("Tarjeta no encontrada");
 
-      if (accountId) {
-        const txRes = await createTransaction({
-          accountId,
-          toAccountId: cardId,
-          type: "transfer",
-          amount,
-          description: `Pago Tarjeta: ${card.name}`,
-          conceptType: "card_payment",
-          date: new Date().toISOString().split("T")[0],
-        });
-        if (txRes && !txRes.success) {
-          throw new Error(txRes.error || "Error al registrar la transferencia a la tarjeta");
-        }
+      const res = await payCreditCard({
+        cardId,
+        fromAccountId: accountId,
+        amount,
+        date: new Date().toISOString().split("T")[0],
+        description: `Pago Tarjeta: ${card.name}`,
+      });
+
+      if (!res.success) {
+        throw new Error(res.error || "Error al registrar el pago de la tarjeta");
       }
 
-      toast.success(`Pago de RD$ ${amount.toLocaleString("es-DO", { minimumFractionDigits: 2 })} transferido a ${card.name}`);
+      toast.success(`Pago de ${formatMoney(amount, card.currency || defaultCurrency)} aplicado a ${card.name}`);
+      if ("warnings" in res && res.warnings?.length) {
+        for (const w of res.warnings) {
+          toast.info(w.message);
+        }
+      }
       await loadData();
     } catch (err: any) {
       toast.error(err.message || "Error al pagar tarjeta");
@@ -971,7 +1056,7 @@ export function LoansClient({
         await deleteLoan(loanId);
         toast.info(`Préstamo "${name}" eliminado`);
         await loadData();
-      } catch (err: any) {
+      } catch {
         toast.error("Error al eliminar préstamo");
       }
     }
@@ -983,7 +1068,7 @@ export function LoansClient({
         await deleteAccount(cardId);
         toast.info(`Tarjeta "${name}" eliminada`);
         await loadData();
-      } catch (err: any) {
+      } catch {
         toast.error("Error al eliminar tarjeta");
       }
     }
@@ -996,6 +1081,8 @@ export function LoansClient({
           onClose={() => setShowNewLoanModal(false)}
           onSave={handleSaveLoan}
           members={members}
+          assetAccounts={payingAccounts}
+          defaultCurrency={defaultCurrency}
         />
       )}
       {editingLoan && (
@@ -1004,12 +1091,15 @@ export function LoansClient({
           onClose={() => setEditingLoan(null)}
           onSave={handleSaveLoan}
           members={members}
+          assetAccounts={payingAccounts}
+          defaultCurrency={defaultCurrency}
         />
       )}
       {showNewCardModal && (
         <CardModal
           onClose={() => setShowNewCardModal(false)}
           onSave={handleSaveCard}
+          defaultCurrency={defaultCurrency}
         />
       )}
       {editingCard && (
@@ -1017,6 +1107,7 @@ export function LoansClient({
           initialData={editingCard}
           onClose={() => setEditingCard(null)}
           onSave={handleSaveCard}
+          defaultCurrency={defaultCurrency}
         />
       )}
       {payingLoan && <PayLoanModal loan={payingLoan} onClose={() => setPayingLoan(null)} onPay={handlePayLoan} accounts={payingAccounts} />}
@@ -1028,10 +1119,8 @@ export function LoansClient({
         <div style={{ display: "flex", alignItems: "flex-end", justifyContent: "space-between", flexWrap: "wrap", gap: "1rem" }}>
           <div className="page-header" style={{ marginBottom: 0 }}>
             <h1 className="page-title">Tarjetas y Préstamos</h1>
-            <p className="page-subtitle">Control de amortizaciones, fechas límite y límites crediticios</p>
+            <p className="page-subtitle">Control de deudas, amortizaciones, saldos a favor y límites crediticios</p>
           </div>
-          
-          {/* Dynamic Button based on active Tab */}
           {tab === "loans" ? (
             <button className="btn btn-primary" onClick={() => { setEditingLoan(null); setShowNewLoanModal(true); }}>
               <Plus size={16} /> Registrar Préstamo
@@ -1044,14 +1133,19 @@ export function LoansClient({
         </div>
 
         {/* Global Debt Summary Cards */}
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: "1rem" }}>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: "1rem" }}>
           <div className="card" style={{ padding: "1.25rem" }}>
             <p style={{ fontSize: "0.8125rem", color: "var(--text-secondary)", marginBottom: "0.25rem" }}>Deuda Total en Préstamos</p>
             <p style={{ fontSize: "1.5rem", fontWeight: 800, color: "var(--color-expense)" }}>{fmt(totalLoanDebt)}</p>
           </div>
           <div className="card" style={{ padding: "1.25rem" }}>
-            <p style={{ fontSize: "0.8125rem", color: "var(--text-secondary)", marginBottom: "0.25rem" }}>Saldos en Tarjetas</p>
+            <p style={{ fontSize: "0.8125rem", color: "var(--text-secondary)", marginBottom: "0.25rem" }}>Deuda en Tarjetas</p>
             <p style={{ fontSize: "1.5rem", fontWeight: 800, color: "var(--color-warning)" }}>{fmt(totalCardDebt)}</p>
+            {totalCardSurplus > 0 && (
+              <p style={{ fontSize: "0.72rem", color: "var(--color-income)", marginTop: 4, fontWeight: 600 }}>
+                Saldo a favor: {fmt(totalCardSurplus)}
+              </p>
+            )}
           </div>
           <div className="card" style={{ padding: "1.25rem" }}>
             <p style={{ fontSize: "0.8125rem", color: "var(--text-secondary)", marginBottom: "0.25rem" }}>Pasivo Total Combinado</p>
@@ -1061,16 +1155,10 @@ export function LoansClient({
 
         {/* Tab Selector */}
         <div style={{ display: "flex", gap: "0.5rem", borderBottom: "1px solid var(--border-subtle)", paddingBottom: "0.5rem" }}>
-          <button
-            onClick={() => setTab("loans")}
-            className={`btn ${tab === "loans" ? "btn-primary" : "btn-ghost"}`}
-          >
+          <button onClick={() => setTab("loans")} className={`btn ${tab === "loans" ? "btn-primary" : "btn-ghost"}`}>
             <Banknote size={16} /> Préstamos y Deudas ({activeLoans.length})
           </button>
-          <button
-            onClick={() => setTab("cards")}
-            className={`btn ${tab === "cards" ? "btn-primary" : "btn-ghost"}`}
-          >
+          <button onClick={() => setTab("cards")} className={`btn ${tab === "cards" ? "btn-primary" : "btn-ghost"}`}>
             <CreditCard size={16} /> Tarjetas de Crédito ({cards.length})
           </button>
         </div>
@@ -1078,7 +1166,6 @@ export function LoansClient({
         {/* Tab 1: Loans */}
         {tab === "loans" && (
           <div style={{ display: "flex", flexDirection: "column", gap: "1.25rem" }}>
-            {/* Sub-filtros: Activos vs Saldados */}
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "0.75rem" }}>
               <div style={{ display: "flex", gap: "0.375rem", background: "var(--bg-active)", padding: "0.25rem", borderRadius: "var(--radius-md)" }}>
                 <button
@@ -1100,8 +1187,8 @@ export function LoansClient({
               </div>
               <span style={{ fontSize: "0.75rem", color: "var(--text-secondary)" }}>
                 {loanStatusFilter === "active"
-                  ? "Mostrando únicamente préstamos con deuda pendiente de saldar"
-                  : "Préstamos finalizados (saldo RD$ 0.00)"}
+                  ? "Mostrando únicamente préstamos con deuda pendiente"
+                  : "Préstamos finalizados (saldo 0.00)"}
               </span>
             </div>
 
@@ -1115,8 +1202,8 @@ export function LoansClient({
                 </p>
                 <p className="empty-state-desc">
                   {loanStatusFilter === "active"
-                    ? "Todos tus préstamos están al día o saldados a RD$ 0.00. Los préstamos saldados se archivan en la pestaña 'Saldados'."
-                    : "Cuando un préstamo llega a balance RD$ 0.00 se archiva automáticamente aquí."}
+                    ? "Todos tus préstamos están al día o saldados."
+                    : "Cuando un préstamo llega a balance 0.00 se archiva aquí."}
                 </p>
                 {loanStatusFilter === "active" && (
                   <button className="btn btn-primary btn-sm" onClick={() => { setEditingLoan(null); setShowNewLoanModal(true); }}>
@@ -1148,15 +1235,7 @@ export function LoansClient({
                           <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
                             <h3 style={{ fontSize: "1.0625rem", fontWeight: 700, letterSpacing: "-0.01em" }}>{loan.name}</h3>
                             {isSettled && (
-                              <span
-                                className="badge"
-                                style={{
-                                  background: "rgba(22, 163, 74, 0.15)",
-                                  color: "var(--color-income)",
-                                  fontWeight: 700,
-                                  fontSize: "0.6875rem",
-                                }}
-                              >
+                              <span className="badge" style={{ background: "rgba(22, 163, 74, 0.15)", color: "var(--color-income)", fontWeight: 700, fontSize: "0.6875rem" }}>
                                 <CheckCircle2 size={11} style={{ display: "inline", marginRight: 3 }} /> Saldado
                               </span>
                             )}
@@ -1172,7 +1251,6 @@ export function LoansClient({
                         </span>
                       </div>
 
-                      {/* Progress */}
                       <div>
                         <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.8125rem", marginBottom: "0.375rem" }}>
                           <span style={{ color: "var(--text-secondary)" }}>Pagado: <strong style={{ color: "var(--text-primary)" }}>{fmt(paid, loan.currency)}</strong></span>
@@ -1181,53 +1259,28 @@ export function LoansClient({
                           </span>
                         </div>
                         <div className="progress-bar">
-                          <div
-                            className="progress-fill"
-                            style={{
-                              width: `${Math.min(100, Math.max(0, pct))}%`,
-                              background: isSettled
-                                ? "linear-gradient(90deg, #16a34a 0%, #22c55e 100%)"
-                                : "linear-gradient(90deg, #16a34a 0%, var(--color-income) 100%)",
-                            }}
-                          />
+                          <div className="progress-fill" style={{ width: `${Math.min(100, Math.max(0, pct))}%`, background: "linear-gradient(90deg, #16a34a 0%, var(--color-income) 100%)" }} />
                         </div>
                       </div>
 
-                      {/* Monthly payment indicator & Action buttons */}
                       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", paddingTop: "0.75rem", borderTop: "1px solid var(--border-hair)" }}>
                         <div>
                           <p style={{ fontSize: "0.6875rem", color: "var(--text-tertiary)", textTransform: "uppercase" }}>Cuota Mensual</p>
                           <p style={{ fontSize: "1rem", fontWeight: 800, color: "var(--text-primary)" }}>{fmt(loan.monthlyPayment, loan.currency)}</p>
                         </div>
                         <div style={{ display: "flex", gap: "0.375rem" }}>
-                          <button
-                            className="btn btn-secondary btn-sm"
-                            onClick={() => setAmortizationLoan(loan)}
-                            title="Ver tabla de amortización"
-                          >
+                          <button className="btn btn-secondary btn-sm" onClick={() => setAmortizationLoan(loan)} title="Ver tabla de amortización">
                             <FileSpreadsheet size={13} /> Tabla
                           </button>
-                          <button
-                            className="btn btn-secondary btn-icon btn-sm"
-                            onClick={() => setEditingLoan(loan)}
-                            title="Editar préstamo"
-                          >
+                          <button className="btn btn-secondary btn-icon btn-sm" onClick={() => setEditingLoan(loan)} title="Editar préstamo">
                             <Pencil size={13} />
                           </button>
                           {!isSettled && (
-                            <button
-                              className="btn btn-primary btn-sm"
-                              onClick={() => setPayingLoan(loan)}
-                            >
+                            <button className="btn btn-primary btn-sm" onClick={() => setPayingLoan(loan)}>
                               Pagar Cuota
                             </button>
                           )}
-                          <button
-                            className="btn btn-ghost btn-icon btn-sm"
-                            style={{ color: "var(--color-expense)" }}
-                            onClick={() => handleDeleteLoan(loan.id, loan.name)}
-                            title="Eliminar préstamo"
-                          >
+                          <button className="btn btn-ghost btn-icon btn-sm" style={{ color: "var(--color-expense)" }} onClick={() => handleDeleteLoan(loan.id, loan.name)} title="Eliminar préstamo">
                             <Trash2 size={13} />
                           </button>
                         </div>
@@ -1266,26 +1319,17 @@ export function LoansClient({
                         </div>
                         <div>
                           <h3 style={{ fontSize: "1rem", fontWeight: 700, letterSpacing: "-0.01em" }}>{card.name}</h3>
-                          <p style={{ fontSize: "0.75rem", color: "var(--text-secondary)" }}>Límite: {fmt(card.creditLimit, card.currency)}</p>
+                          <p style={{ fontSize: "0.75rem", color: "var(--text-secondary)" }}>Límite (banco): {fmt(card.creditLimit, card.currency)}</p>
                         </div>
                       </div>
                       <div style={{ display: "flex", gap: "0.375rem" }}>
-                        <button
-                          className="btn btn-secondary btn-icon btn-sm"
-                          onClick={() => setEditingCard(card)}
-                          title="Editar tarjeta"
-                        >
+                        <button className="btn btn-secondary btn-icon btn-sm" onClick={() => setEditingCard(card)} title="Editar tarjeta">
                           <Pencil size={13} />
                         </button>
                         <button className="btn btn-primary btn-sm" onClick={() => setPayingCard(card)}>
                           Pagar Tarjeta
                         </button>
-                        <button
-                          className="btn btn-ghost btn-icon btn-sm"
-                          style={{ color: "var(--color-expense)" }}
-                          onClick={() => handleDeleteCard(card.id, card.name)}
-                          title="Eliminar tarjeta"
-                        >
+                        <button className="btn btn-ghost btn-icon btn-sm" style={{ color: "var(--color-expense)" }} onClick={() => handleDeleteCard(card.id, card.name)} title="Eliminar tarjeta">
                           <Trash2 size={13} />
                         </button>
                       </div>
@@ -1293,10 +1337,22 @@ export function LoansClient({
 
                     {/* Utilization bar */}
                     <div>
-                      <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.8125rem", marginBottom: "0.375rem" }}>
-                        <span style={{ color: "var(--text-secondary)" }}>Deuda actual: <strong style={{ color: "var(--color-expense)" }}>{fmt(card.balance, card.currency)}</strong></span>
+                      <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.8125rem", marginBottom: "0.375rem", flexWrap: "wrap", gap: "0.25rem" }}>
+                        {card.surplus > 0 ? (
+                          <span style={{ color: "var(--color-income)", fontWeight: 700 }}>
+                            Saldo a favor: {fmt(card.surplus, card.currency)} (Al día)
+                          </span>
+                        ) : card.balance === 0 ? (
+                          <span style={{ color: "var(--color-income)", fontWeight: 700 }}>
+                            Al día · Deuda: {fmt(0, card.currency)}
+                          </span>
+                        ) : (
+                          <span style={{ color: "var(--text-secondary)" }}>
+                            Deuda actual: <strong style={{ color: "var(--color-expense)" }}>{fmt(card.balance, card.currency)}</strong>
+                          </span>
+                        )}
                         <span style={{ fontWeight: 700, color: isHighUtil ? "var(--color-expense)" : "var(--text-secondary)" }}>
-                          {utilPct.toFixed(0)}% utilizado
+                          Disponible: {fmt(card.availableCredit, card.currency)}
                         </span>
                       </div>
                       <div className="progress-bar">

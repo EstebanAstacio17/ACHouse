@@ -22,7 +22,8 @@ import {
   type BusinessQuote,
 } from "@achouse/types";
 import { getTenantContext, requireWriter } from "@/lib/tenant";
-import { buildBalanceAdjustment, buildAuditEntry } from "@/lib/ledger";
+import { postTransaction } from "@/lib/finance/ledger-service";
+import { fromCents, toCents } from "@/lib/finance/money";
 
 async function getAuthContext(requireWrite = false) {
   const ctx = requireWrite ? await requireWriter() : await getTenantContext();
@@ -497,25 +498,7 @@ export async function recordQuotePayment(
     profit: Number((Number(quote.profitTotal || 0) * ratio).toFixed(2)),
   };
 
-  const txId = createId();
-  const txStatement = db.insert(transactions).values({
-    id: txId,
-    householdId,
-    accountId: payload.accountId,
-    businessId: quote.businessId,
-    memberId: payload.memberId || quote.memberId || currentMember.id,
-    type: "income",
-    amount: String(payAmount.toFixed(2)),
-    currency: quote.currency || "DOP",
-    description: `Cobro cotización: "${quote.title}" — Cliente: ${quote.clientName}${payload.notes ? ` (${payload.notes})` : ""}`,
-    date: new Date(),
-    status: "cleared",
-    conceptType: "income_sale",
-    costBreakdown: pocketBreakdown,
-    quoteId: quote.id,
-    createdBy: userId,
-  });
-
+  const ctx = await requireWriter();
   const quoteUpdateStatement = db
     .update(businessQuotes)
     .set({
@@ -526,36 +509,35 @@ export async function recordQuotePayment(
       accountId: payload.accountId,
       updatedAt: new Date(),
     })
-    .where(eq(businessQuotes.id, quote.id));
+    .where(and(eq(businessQuotes.id, quote.id), eq(businessQuotes.householdId, householdId)));
 
-  const balanceAdjustment = buildBalanceAdjustment(householdId, payload.accountId, payAmount);
-  const auditStatement = buildAuditEntry({
-    householdId,
-    memberId: currentMember.id,
-    action: "create",
-    entityType: "quote_payment",
-    entityId: txId,
-    newValues: {
-      quoteId: quote.id,
-      amount: payAmount,
+  const ledgerResult = await postTransaction(
+    ctx,
+    {
       accountId: payload.accountId,
-      newRemainingAmount,
-      newStatus,
+      businessId: quote.businessId,
+      fundingBusinessId: quote.businessId,
+      memberId: payload.memberId || quote.memberId || currentMember.id,
+      type: "income",
+      amount: fromCents(toCents(payAmount)),
+      currency: quote.currency || "DOP",
+      description: `Cobro cotización: "${quote.title}" — Cliente: ${quote.clientName}${payload.notes ? ` (${payload.notes})` : ""}`,
+      counterparty: quote.clientName,
+      date: new Date(),
+      status: "cleared",
+      conceptType: "income_sale",
+      costBreakdown: pocketBreakdown,
+      quoteId: quote.id,
     },
-  });
+    [quoteUpdateStatement]
+  );
 
-  const batchOperations: any[] = [txStatement, quoteUpdateStatement];
-  if (balanceAdjustment) {
-    batchOperations.push(balanceAdjustment);
-  }
-  if (auditStatement) {
-    batchOperations.push(auditStatement);
+  if (!ledgerResult.success) {
+    throw new Error(ledgerResult.error);
   }
 
-  await db.batch(batchOperations as [any, ...any[]]);
-
-  revalidatePath("/businesses");
-  revalidatePath("/transactions");
+  revalidatePath("/dashboard/businesses");
+  revalidatePath("/dashboard/transactions");
   revalidatePath("/dashboard");
 
   return {

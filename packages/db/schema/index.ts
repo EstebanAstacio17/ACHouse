@@ -144,9 +144,15 @@ export const transactions = pgTable(
     status: transactionStatusEnum("status").notNull().default("cleared"),
     toAccountId: text("to_account_id").references(() => accounts.id), // for transfers
     // Multi-unit & Concept Tracking
-    conceptType: text("concept_type"), // 'material' | 'labor' | 'energy' | 'wear_equipment' | 'profit_draw' | 'operational_expense' | 'income_sale'
-    costBreakdown: jsonb("cost_breakdown"), // pocket allocations { material, energy, wearRisk, labor, profit }
+    conceptType: text("concept_type"), // 'material' | 'labor' | 'energy' | 'wear_equipment' | 'profit_draw' | 'operational_expense' | 'income_sale' | 'card_payment' | 'loan_payment' | 'loan_disbursement' | 'opening_balance' | 'balance_adjustment' | 'intercompany' | 'cash_advance' | 'refund'
+    costBreakdown: jsonb("cost_breakdown"), // pocket allocations or loan { principal, interest }
     quoteId: text("quote_id"), // linked businessQuote
+    // Financial traceability & payables/receivables
+    fundingBusinessId: text("funding_business_id").references(() => businesses.id),
+    dueDate: timestamp("due_date", { withTimezone: true }),
+    counterparty: text("counterparty"),
+    relatedTransactionId: text("related_transaction_id"),
+    loanId: text("loan_id").references(() => loans.id),
     createdBy: text("created_by").notNull(),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
@@ -158,6 +164,9 @@ export const transactions = pgTable(
     index("idx_transactions_to_account_id").on(table.toAccountId),
     index("idx_transactions_category_id").on(table.categoryId),
     index("idx_transactions_business_id").on(table.businessId),
+    index("idx_transactions_funding_business_id").on(table.fundingBusinessId),
+    index("idx_transactions_status_due_date").on(table.householdId, table.status, table.dueDate),
+    index("idx_transactions_loan_id").on(table.loanId),
     index("idx_transactions_member_id").on(table.memberId),
   ]
 );
@@ -467,6 +476,16 @@ export const transactionsRelations = relations(transactions, ({ one, many }) => 
   business: one(businesses, {
     fields: [transactions.businessId],
     references: [businesses.id],
+    relationName: "businessTransactionsOwner",
+  }),
+  fundingBusiness: one(businesses, {
+    fields: [transactions.fundingBusinessId],
+    references: [businesses.id],
+    relationName: "businessTransactionsFunding",
+  }),
+  loan: one(loans, {
+    fields: [transactions.loanId],
+    references: [loans.id],
   }),
   project: one(projects, {
     fields: [transactions.projectId],
@@ -485,6 +504,8 @@ export const businessesRelations = relations(businesses, ({ one, many }) => ({
     references: [households.id],
   }),
   transactions: many(businessTransactions),
+  ledgerTransactions: many(transactions, { relationName: "businessTransactionsOwner" }),
+  fundedTransactions: many(transactions, { relationName: "businessTransactionsFunding" }),
   projects: many(projects),
   catalogItems: many(businessCatalogItems),
   quotes: many(businessQuotes),

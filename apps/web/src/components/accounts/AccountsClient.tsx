@@ -3,9 +3,11 @@
 import { useState, useEffect } from "react";
 import { Plus, CreditCard, Wallet, PiggyBank, Banknote, Pencil, Trash2, X, Check, TrendingUp, TrendingDown, AlertCircle, ShieldCheck, User, Building2 } from "lucide-react";
 import { useToast } from "@/components/ui/ToastContext";
-import { getAccounts, createAccount, updateAccount, deleteAccount, getMembers } from "@/lib/actions/entities";
+import { getAccounts, createAccount, updateAccount, adjustAccountBalance, deleteAccount, getMembers } from "@/lib/actions/entities";
 import { getBusinesses } from "@/lib/actions/businesses-projects-loans";
 import { CURRENCIES, formatMoney } from "@/lib/geo";
+import { getCreditCardState } from "@/lib/finance/money";
+import { computeHouseholdPosition } from "@/lib/finance/metrics";
 import { useSafeBackdropClose } from "@/lib/useSafeBackdropClose";
 
 export interface AccountItem {
@@ -137,18 +139,23 @@ function AccountModal({
             </div>
 
             {/* Balance & Currency */}
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0.75rem" }}>
-              <div className="form-group">
-                <label className="label">Balance Inicial</label>
-                <input
-                  className="input"
-                  type="number"
-                  step="0.01"
-                  placeholder="0.00"
-                  value={form.balance}
-                  onChange={e => set("balance", e.target.value)}
-                />
-              </div>
+            <div style={{ display: "grid", gridTemplateColumns: initialData ? "1fr" : "1fr 1fr", gap: "0.75rem" }}>
+              {!initialData && (
+                <div className="form-group">
+                  <label className="label">
+                    {type === "credit" ? "Deuda Inicial (0 si está al día)" : "Balance Inicial"}
+                  </label>
+                  <input
+                    className="input"
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    placeholder="0.00"
+                    value={form.balance}
+                    onChange={e => set("balance", e.target.value)}
+                  />
+                </div>
+              )}
               <div className="form-group">
                 <label className="label">Moneda</label>
                 <select className="input" value={form.currency} onChange={e => set("currency", e.target.value)}>
@@ -160,6 +167,11 @@ function AccountModal({
                 </select>
               </div>
             </div>
+            {initialData && (
+              <p style={{ fontSize: "0.73rem", color: "var(--text-tertiary)", marginTop: "-0.35rem" }}>
+                Para modificar el saldo actual usa el botón <strong>"Ajustar"</strong> en la tarjeta de la cuenta; así quedará registrado con motivo contable auditado.
+              </p>
+            )}
 
             {/* Ownership: Member or Business */}
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0.75rem" }}>
@@ -271,6 +283,9 @@ export function AccountsClient() {
   const [businessesList, setBusinessesList] = useState<Array<{ id: string; name: string }>>([]);
   const [showModal, setShowModal] = useState(false);
   const [editingAccount, setEditingAccount] = useState<AccountItem | null>(null);
+  const [adjustingAccount, setAdjustingAccount] = useState<AccountItem | null>(null);
+  const [adjustValue, setAdjustValue] = useState("");
+  const [adjustReason, setAdjustReason] = useState("");
 
   useEffect(() => {
     let active = true;
@@ -319,13 +334,60 @@ export function AccountsClient() {
     return formatMoney(n, currency);
   };
 
-  const totalAssets = accounts
-    .filter(a => parseFloat(a.balance) > 0)
-    .reduce((s, a) => s + parseFloat(a.balance), 0);
+  const position = computeHouseholdPosition(accounts, [], [], "DOP");
+  const totalOwnCash = position.primary.ownCashCents / 100;
+  const totalCardDebt = position.primary.cardDebtCents / 100;
+  const totalCardSurplus = position.primary.cardSurplusCents / 100;
+  const totalAvailableCredit = position.primary.availableCreditCents / 100;
+  const netAccounts = totalOwnCash + totalCardSurplus - totalCardDebt;
 
-  const totalDebt = accounts
-    .filter(a => parseFloat(a.balance) < 0)
-    .reduce((s, a) => s + Math.abs(parseFloat(a.balance)), 0);
+  const handleAdjustBalance = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!adjustingAccount) return;
+    const isCredit = adjustingAccount.type === "credit";
+    const parsed = parseFloat(adjustValue);
+    if (isNaN(parsed)) {
+      toast.error("Ingresa un monto válido");
+      return;
+    }
+    // Para tarjeta de crédito el usuario ingresa deuda (>= 0), que contablemente es -deuda
+    const targetBalance = isCredit ? -Math.abs(parsed) : parsed;
+    const res = await adjustAccountBalance({
+      accountId: adjustingAccount.id,
+      targetBalance,
+      reason: adjustReason,
+    });
+    if (!res.success) {
+      toast.error((res as any).error || "Error al ajustar saldo");
+      return;
+    }
+    toast.success("Ajuste contable registrado y auditado");
+    const refreshed = await getAccounts();
+    if (refreshed) {
+      setAccounts(
+        refreshed.map((a: any) => ({
+          id: a.id,
+          name: a.name,
+          type: a.type,
+          balance: String(a.balance ?? "0"),
+          currency: a.currency ?? "DOP",
+          isActive: a.isActive ?? true,
+          creditLimit: a.creditLimit ? String(a.creditLimit) : null,
+          availableCredit: a.availableCredit ? String(a.availableCredit) : null,
+          statementDay: a.statementDay,
+          paymentDueDay: a.paymentDueDay,
+          minimumPayment: a.minimumPayment ? String(a.minimumPayment) : null,
+          ownerMemberId: a.ownerMemberId || null,
+          businessId: a.businessId || null,
+          ownerMember: a.ownerMember ? { id: a.ownerMember.id, displayName: a.ownerMember.displayName } : null,
+          business: a.business ? { id: a.business.id, name: a.business.name } : null,
+        }))
+      );
+    }
+    setAdjustingAccount(null);
+    setAdjustValue("");
+    setAdjustReason("");
+  };
 
   const handleSaveAccount = async (saved: Partial<AccountItem>) => {
     try {
@@ -333,7 +395,6 @@ export function AccountsClient() {
         await updateAccount(saved.id, {
           name: saved.name,
           type: saved.type as any,
-          balance: saved.balance !== undefined ? parseFloat(saved.balance) : undefined,
           currency: saved.currency,
           ownerMemberId: saved.ownerMemberId,
           businessId: saved.businessId,
@@ -342,20 +403,29 @@ export function AccountsClient() {
           paymentDueDay: saved.paymentDueDay ? Number(saved.paymentDueDay) : undefined,
           minimumPayment: saved.minimumPayment ? parseFloat(saved.minimumPayment) : undefined,
         });
-        const memObj = membersList.find(m => m.id === saved.ownerMemberId);
-        const bizObj = businessesList.find(b => b.id === saved.businessId);
-        setAccounts(prev => prev.map(a => a.id === saved.id ? {
-          ...a,
-          ...saved,
-          ownerMember: memObj || null,
-          business: bizObj || null,
-        } as AccountItem : a));
+        const refreshed = await getAccounts();
+        if (refreshed) {
+          setAccounts(refreshed.map((a: any) => ({
+            id: a.id, name: a.name, type: a.type, balance: String(a.balance ?? "0"),
+            currency: a.currency ?? "DOP", isActive: a.isActive ?? true,
+            creditLimit: a.creditLimit ? String(a.creditLimit) : null,
+            availableCredit: a.availableCredit ? String(a.availableCredit) : null,
+            statementDay: a.statementDay, paymentDueDay: a.paymentDueDay,
+            minimumPayment: a.minimumPayment ? String(a.minimumPayment) : null,
+            ownerMemberId: a.ownerMemberId || null, businessId: a.businessId || null,
+            ownerMember: a.ownerMember ? { id: a.ownerMember.id, displayName: a.ownerMember.displayName } : null,
+            business: a.business ? { id: a.business.id, name: a.business.name } : null,
+          })));
+        }
         toast.success("Cuenta actualizada exitosamente");
       } else {
+        const isCredit = saved.type === "credit";
+        const initialAmt = saved.balance ? Math.max(0, parseFloat(saved.balance)) : 0;
         const res = await createAccount({
           name: saved.name!,
           type: (saved.type as any) || "checking",
-          balance: saved.balance ? parseFloat(saved.balance) : 0,
+          balance: isCredit ? 0 : initialAmt,
+          initialDebt: isCredit ? initialAmt : undefined,
           currency: saved.currency || "DOP",
           ownerMemberId: saved.ownerMemberId,
           businessId: saved.businessId,
@@ -417,6 +487,57 @@ export function AccountsClient() {
         />
       )}
 
+      {adjustingAccount && (
+        <div
+          className="overlay"
+          style={{ display: "flex", alignItems: "center", justifyContent: "center" }}
+          onClick={() => setAdjustingAccount(null)}
+        >
+          <div className="modal" style={{ width: "min(440px, 95vw)" }} onClick={e => e.stopPropagation()}>
+            <div className="modal-header">
+              <h2 style={{ fontWeight: 700, fontSize: "1.0625rem" }}>Ajustar Saldo: {adjustingAccount.name}</h2>
+              <button className="btn btn-ghost btn-icon" onClick={() => setAdjustingAccount(null)}><X size={18} /></button>
+            </div>
+            <form onSubmit={handleAdjustBalance}>
+              <div className="modal-body" style={{ display: "flex", flexDirection: "column", gap: "0.875rem" }}>
+                <div className="form-group">
+                  <label className="label">
+                    {adjustingAccount.type === "credit" ? "Deuda real actual" : "Saldo real actual"}
+                  </label>
+                  <input
+                    className="input"
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    required
+                    value={adjustValue}
+                    onChange={e => setAdjustValue(e.target.value)}
+                  />
+                </div>
+                <div className="form-group">
+                  <label className="label">Motivo obligatorio del ajuste *</label>
+                  <input
+                    className="input"
+                    required
+                    minLength={3}
+                    placeholder="Ej: Cuadre con estado de cuenta bancario..."
+                    value={adjustReason}
+                    onChange={e => setAdjustReason(e.target.value)}
+                  />
+                </div>
+                <p style={{ fontSize: "0.73rem", color: "var(--text-tertiary)" }}>
+                  Se registrará una transacción de tipo <strong>Ajuste Contable</strong> auditada (no afecta ingresos ni gastos del mes).
+                </p>
+              </div>
+              <div className="modal-footer">
+                <button type="button" className="btn btn-secondary" onClick={() => setAdjustingAccount(null)}>Cancelar</button>
+                <button type="submit" className="btn btn-primary"><Check size={15} /> Aplicar Ajuste</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       <div style={{ display: "flex", flexDirection: "column", gap: "1.5rem" }}>
         <div style={{ display: "flex", alignItems: "flex-end", justifyContent: "space-between", flexWrap: "wrap", gap: "1rem" }}>
           <div className="page-header" style={{ marginBottom: 0 }}>
@@ -432,17 +553,19 @@ export function AccountsClient() {
         </div>
 
         {/* Summary */}
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: "1rem" }}>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: "1rem" }}>
           {[
-            { label: "Total Activos / Liquidez", value: fmt(totalAssets), color: "var(--color-income)", Icon: TrendingUp },
-            { label: "Total Deuda en Tarjetas", value: fmt(totalDebt), color: "var(--color-expense)", Icon: TrendingDown },
-            { label: "Patrimonio Neto en Cuentas", value: fmt(totalAssets - totalDebt), color: "var(--accent)", Icon: Wallet },
+            { label: "Dinero Disponible (Propio)", value: fmt(totalOwnCash), color: "var(--color-income)", Icon: TrendingUp, sub: "Solo efectivo, corriente y ahorros" },
+            { label: "Deuda en Tarjetas", value: fmt(totalCardDebt), color: "var(--color-expense)", Icon: TrendingDown, sub: totalCardSurplus > 0 ? `Saldo a favor: ${fmt(totalCardSurplus)}` : "Pasivo crediticio" },
+            { label: "Patrimonio Neto en Cuentas", value: fmt(netAccounts), color: "var(--accent)", Icon: Wallet, sub: "Propio + a favor − deuda" },
+            { label: "Crédito Disponible (Banco)", value: fmt(totalAvailableCredit), color: "var(--color-warning)", Icon: ShieldCheck, sub: "Informativo · NO es dinero propio" },
           ].map(s => (
             <div key={s.label} className="kpi-card">
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
                 <div>
                   <p style={{ fontSize: "0.8125rem", color: "var(--text-secondary)", marginBottom: "0.25rem" }}>{s.label}</p>
-                  <p style={{ fontSize: "1.5rem", fontWeight: 800, color: s.color, letterSpacing: "-0.02em" }}>{s.value}</p>
+                  <p style={{ fontSize: "1.4rem", fontWeight: 800, color: s.color, letterSpacing: "-0.02em" }}>{s.value}</p>
+                  <p style={{ fontSize: "0.7rem", color: "var(--text-tertiary)", marginTop: "0.2rem" }}>{s.sub}</p>
                 </div>
                 <div style={{ width: 36, height: 36, borderRadius: "var(--radius-md)", background: "var(--bg-active)", display: "flex", alignItems: "center", justifyContent: "center" }}>
                   <s.Icon size={18} color={s.color} />
@@ -512,6 +635,19 @@ export function AccountsClient() {
                       </div>
                       <div style={{ display: "flex", gap: "0.25rem" }}>
                         <button
+                          className="btn btn-secondary btn-sm"
+                          style={{ fontSize: "0.7rem", padding: "0.25rem 0.5rem" }}
+                          onClick={() => {
+                            const st = acc.type === "credit" ? getCreditCardState(acc) : null;
+                            setAdjustingAccount(acc);
+                            setAdjustValue(st ? String(st.debtCents / 100) : String(parseFloat(acc.balance || "0")));
+                            setAdjustReason("");
+                          }}
+                          title="Ajuste contable auditado"
+                        >
+                          Ajustar
+                        </button>
+                        <button
                           className="btn btn-ghost btn-icon btn-sm"
                           onClick={() => { setEditingAccount(acc); setShowModal(true); }}
                           title="Editar cuenta"
@@ -529,39 +665,57 @@ export function AccountsClient() {
                       </div>
                     </div>
 
-                    <div style={{ marginBottom: "1rem" }}>
-                      <p style={{ fontSize: "0.75rem", color: "var(--text-tertiary)", marginBottom: "0.25rem" }}>Saldo Actual</p>
-                      <p style={{ fontSize: "1.75rem", fontWeight: 800, color: isNegative ? "var(--color-expense)" : "var(--text-primary)", letterSpacing: "-0.03em" }}>
-                        {fmt(Math.abs(balance), acc.currency)}
-                        {isNegative && <span style={{ fontSize: "0.75rem", color: "var(--color-expense)", marginLeft: 6, fontWeight: 600 }}>deuda</span>}
-                      </p>
-                    </div>
-
-                    {acc.type === "credit" && acc.creditLimit && (
-                      <div style={{ background: "var(--bg-active)", padding: "0.75rem", borderRadius: "var(--radius-md)", marginBottom: "0.75rem" }}>
-                        <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "0.375rem" }}>
-                          <span style={{ fontSize: "0.75rem", color: "var(--text-secondary)" }}>Crédito Disponible</span>
-                          <span style={{ fontSize: "0.75rem", fontWeight: 600, color: "var(--text-primary)" }}>
-                            {fmt(parseFloat(acc.availableCredit ?? "0"))} / {fmt(parseFloat(acc.creditLimit))}
-                          </span>
-                        </div>
-                        <div className="progress-bar">
-                          <div
-                            className="progress-fill"
-                            style={{
-                              width: `${Math.min(100, Math.max(0, (parseFloat(acc.availableCredit ?? "0") / parseFloat(acc.creditLimit)) * 100))}%`,
-                              background: `linear-gradient(90deg, ${cfg.color} 0%, ${cfg.color}cc 100%)`,
-                            }}
-                          />
-                        </div>
-                        {acc.paymentDueDay && (
-                          <div style={{ marginTop: "0.5rem", display: "flex", alignItems: "center", gap: "0.375rem" }}>
-                            <AlertCircle size={12} color="var(--color-warning)" />
-                            <span style={{ fontSize: "0.73rem", color: "var(--text-secondary)" }}>
-                              Corte: día {acc.statementDay ?? 15} · Pago límite: día {acc.paymentDueDay} (Mín. {fmt(parseFloat(acc.minimumPayment ?? "0"))})
-                            </span>
+                    {acc.type === "credit" ? (() => {
+                      const cardSt = getCreditCardState(acc);
+                      return (
+                        <>
+                          <div style={{ marginBottom: "1rem" }}>
+                            <p style={{ fontSize: "0.75rem", color: "var(--text-tertiary)", marginBottom: "0.25rem" }}>
+                              {cardSt.surplusCents > 0 ? "Saldo a Favor (sobrepago)" : "Deuda Actual"}
+                            </p>
+                            <p style={{ fontSize: "1.75rem", fontWeight: 800, color: cardSt.debtCents > 0 ? "var(--color-expense)" : "var(--color-income)", letterSpacing: "-0.03em" }}>
+                              {cardSt.surplusCents > 0
+                                ? fmt(cardSt.surplusCents / 100, acc.currency)
+                                : fmt(cardSt.debtCents / 100, acc.currency)}
+                              {cardSt.debtCents > 0 && <span style={{ fontSize: "0.75rem", color: "var(--color-expense)", marginLeft: 6, fontWeight: 600 }}>deuda</span>}
+                              {cardSt.debtCents === 0 && cardSt.surplusCents === 0 && <span style={{ fontSize: "0.75rem", color: "var(--color-income)", marginLeft: 6, fontWeight: 600 }}>al día</span>}
+                            </p>
                           </div>
-                        )}
+                          {acc.creditLimit && (
+                            <div style={{ background: "var(--bg-active)", padding: "0.75rem", borderRadius: "var(--radius-md)", marginBottom: "0.75rem" }}>
+                              <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "0.375rem" }}>
+                                <span style={{ fontSize: "0.75rem", color: "var(--text-secondary)" }}>Crédito Disponible (Banco)</span>
+                                <span style={{ fontSize: "0.75rem", fontWeight: 600, color: "var(--text-primary)" }}>
+                                  {fmt(cardSt.availableCents / 100, acc.currency)} / {fmt(cardSt.creditLimitCents / 100, acc.currency)}
+                                </span>
+                              </div>
+                              <div className="progress-bar">
+                                <div
+                                  className="progress-fill"
+                                  style={{
+                                    width: `${Math.min(100, Math.max(0, cardSt.utilizationPct))}%`,
+                                    background: cardSt.utilizationPct > 50 ? "var(--color-expense)" : cfg.color,
+                                  }}
+                                />
+                              </div>
+                              {acc.paymentDueDay && (
+                                <div style={{ marginTop: "0.5rem", display: "flex", alignItems: "center", gap: "0.375rem" }}>
+                                  <AlertCircle size={12} color="var(--color-warning)" />
+                                  <span style={{ fontSize: "0.73rem", color: "var(--text-secondary)" }}>
+                                    Corte: día {acc.statementDay ?? 15} · Pago límite: día {acc.paymentDueDay} (Mín. {fmt(parseFloat(acc.minimumPayment ?? "0"), acc.currency)})
+                                  </span>
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </>
+                      );
+                    })() : (
+                      <div style={{ marginBottom: "1rem" }}>
+                        <p style={{ fontSize: "0.75rem", color: "var(--text-tertiary)", marginBottom: "0.25rem" }}>Saldo Disponible (Propio)</p>
+                        <p style={{ fontSize: "1.75rem", fontWeight: 800, color: isNegative ? "var(--color-expense)" : "var(--text-primary)", letterSpacing: "-0.03em" }}>
+                          {fmt(balance, acc.currency)}
+                        </p>
                       </div>
                     )}
                   </div>

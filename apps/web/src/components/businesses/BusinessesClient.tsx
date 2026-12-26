@@ -8,7 +8,7 @@ import {
 } from "lucide-react";
 import { format } from "date-fns";
 import { useToast } from "@/components/ui/ToastContext";
-import { getBusinesses, createBusiness, updateBusiness, deleteBusiness } from "@/lib/actions/businesses-projects-loans";
+import { getBusinesses, getIntercompanyDebts, settleIntercompanyDebt, createBusiness, updateBusiness, deleteBusiness } from "@/lib/actions/businesses-projects-loans";
 import { getMembers, getAccounts } from "@/lib/actions/entities";
 import { confirmPendingTransaction } from "@/lib/actions/transactions";
 import { formatMoney } from "@/lib/geo";
@@ -26,6 +26,23 @@ export interface BusinessItem {
   pendingIncome?: number;
   pendingExpenses?: number;
   projectedNet?: number;
+  availableFund?: number;
+  fundedIn?: number;
+  fundedOut?: number;
+  intercompanyNet?: number;
+  intercompanyCounterparties?: Array<{ businessId: string; name: string; net: number }>;
+  recentTraceability?: Array<{
+    id: string;
+    date: string;
+    description: string;
+    natureLabel: string;
+    amount: string;
+    currency: string;
+    accountName: string;
+    ownerBusinessName: string | null;
+    fundingBusinessName: string | null;
+    isCrossBusiness: boolean;
+  }>;
   transactions: number;
   pendingCount?: number;
   pendingTransactions?: Array<{
@@ -360,6 +377,9 @@ function ConfirmCollectionModal({
 export function BusinessesClient() {
   const toast = useToast();
   const [businesses, setBusinesses] = useState<BusinessItem[]>(INITIAL_BUSINESSES);
+  const [intercompanyDebts, setIntercompanyDebts] = useState<Array<{
+    fromBusinessId: string; fromName: string; toBusinessId: string; toName: string; currency: string; amount: number;
+  }>>([]);
   const [availableMembers, setAvailableMembers] = useState<MemberOption[]>([]);
   const [accountsList, setAccountsList] = useState<Array<{ id: string; name: string; currency?: string }>>([]);
   const [showModal, setShowModal] = useState(false);
@@ -369,11 +389,16 @@ export function BusinessesClient() {
 
   const fetchData = async () => {
     try {
-      const [bizRes, membersRes, accsRes] = await Promise.allSettled([
+      const [bizRes, membersRes, accsRes, debtsRes] = await Promise.allSettled([
         getBusinesses(),
         getMembers(),
         getAccounts(),
+        getIntercompanyDebts(),
       ]);
+
+      if (debtsRes.status === "fulfilled" && debtsRes.value) {
+        setIntercompanyDebts(debtsRes.value);
+      }
 
       if (bizRes.status === "fulfilled" && bizRes.value) {
         const bizData = bizRes.value;
@@ -390,6 +415,12 @@ export function BusinessesClient() {
             pendingExpenses: Number(b.pendingExpenses || 0),
             net: Number(b.net || 0),
             projectedNet: Number(b.projectedNet || 0),
+            availableFund: Number(b.availableFund ?? (Number(b.income || 0) - Number(b.expenses || 0))),
+            fundedIn: Number(b.fundedIn || 0),
+            fundedOut: Number(b.fundedOut || 0),
+            intercompanyNet: Number(b.intercompanyNet || 0),
+            intercompanyCounterparties: b.intercompanyCounterparties || [],
+            recentTraceability: b.recentTraceability || [],
             transactions: Number(b.transactions || 0),
             pendingCount: Number(b.pendingCount || 0),
             pendingTransactions: b.pendingTransactions || [],
@@ -571,6 +602,66 @@ export function BusinessesClient() {
             </p>
           </div>
         </div>
+
+        {/* Intercompany Balances / Cuentas entre Negocios (P3) */}
+        {intercompanyDebts.length > 0 && (
+          <div className="card" style={{ padding: "1.125rem", background: "var(--color-warning-dim)", border: "1px solid var(--color-warning)" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", marginBottom: "0.625rem" }}>
+              <AlertCircle size={16} color="var(--color-warning)" />
+              <h3 style={{ fontSize: "0.9375rem", fontWeight: 700, margin: 0, color: "var(--color-warning)" }}>
+                Cuentas entre Negocios (Trazabilidad de Fondos)
+              </h3>
+            </div>
+            <div style={{ display: "flex", flexDirection: "column", gap: "0.5rem" }}>
+              {intercompanyDebts.map(d => (
+                <div
+                  key={`${d.fromBusinessId}-${d.toBusinessId}-${d.currency}`}
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    flexWrap: "wrap",
+                    gap: "0.5rem",
+                    background: "var(--bg-card)",
+                    padding: "0.625rem 0.875rem",
+                    borderRadius: "var(--radius-sm)",
+                    fontSize: "0.8125rem",
+                  }}
+                >
+                  <span>
+                    <strong>{d.fromName}</strong> le debe a <strong>{d.toName}</strong>{" "}
+                    <strong style={{ color: "var(--color-warning)" }}>{fmt(d.amount, d.currency)}</strong>
+                  </span>
+                  <button
+                    className="btn btn-sm btn-primary"
+                    style={{ fontSize: "0.72rem", padding: "0.25rem 0.6rem" }}
+                    onClick={async () => {
+                      if (!accountsList[0]) {
+                        toast.error("Registra primero una cuenta en el hogar");
+                        return;
+                      }
+                      const res = await settleIntercompanyDebt({
+                        fromBusinessId: d.fromBusinessId,
+                        toBusinessId: d.toBusinessId,
+                        amount: d.amount,
+                        accountId: accountsList[0].id,
+                        notes: "Liquidación desde panel de negocios",
+                      });
+                      if (!res.success) {
+                        toast.error((res as any).error || "Error al liquidar deuda entre negocios");
+                        return;
+                      }
+                      toast.success(`Saldo entre ${d.fromName} y ${d.toName} liquidado`);
+                      await fetchData();
+                    }}
+                  >
+                    <CheckCircle2 size={12} /> Saldar
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
 
         {/* Businesses List or Empty State */}
         {businesses.length === 0 ? (
@@ -778,20 +869,28 @@ export function BusinessesClient() {
                   )}
 
                   {/* KPI Summary */}
-                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0.75rem" }}>
-                    <div style={{ padding: "0.75rem", background: "var(--bg-card-alt)", borderRadius: "var(--radius-md)", textAlign: "center" }}>
-                      <p style={{ fontSize: "0.6875rem", color: "var(--text-secondary)", textTransform: "uppercase", marginBottom: "0.25rem" }}>
-                        Ganancia Neta Real
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "0.625rem" }}>
+                    <div style={{ padding: "0.65rem", background: "var(--bg-card-alt)", borderRadius: "var(--radius-md)", textAlign: "center" }}>
+                      <p style={{ fontSize: "0.65rem", color: "var(--text-secondary)", textTransform: "uppercase", marginBottom: "0.2rem" }}>
+                        Ganancia (P&L)
                       </p>
-                      <p style={{ fontSize: "1.125rem", fontWeight: 800, color: net >= 0 ? "var(--color-income)" : "var(--color-expense)", margin: 0 }}>
+                      <p style={{ fontSize: "1rem", fontWeight: 800, color: net >= 0 ? "var(--color-income)" : "var(--color-expense)", margin: 0 }}>
                         {fmt(net, b.currency)}
                       </p>
                     </div>
-                    <div style={{ padding: "0.75rem", background: "var(--bg-card-alt)", borderRadius: "var(--radius-md)", textAlign: "center" }}>
-                      <p style={{ fontSize: "0.6875rem", color: "var(--text-secondary)", textTransform: "uppercase", marginBottom: "0.25rem" }}>
-                        Margen Actual
+                    <div style={{ padding: "0.65rem", background: "var(--bg-card-alt)", borderRadius: "var(--radius-md)", textAlign: "center" }}>
+                      <p style={{ fontSize: "0.65rem", color: "var(--text-secondary)", textTransform: "uppercase", marginBottom: "0.2rem" }}>
+                        Fondo Disp.
                       </p>
-                      <p style={{ fontSize: "1.125rem", fontWeight: 800, color: "var(--accent)", margin: 0 }}>
+                      <p style={{ fontSize: "1rem", fontWeight: 800, color: (b.availableFund ?? 0) >= 0 ? "var(--accent)" : "var(--color-warning)", margin: 0 }}>
+                        {fmt(b.availableFund ?? net, b.currency)}
+                      </p>
+                    </div>
+                    <div style={{ padding: "0.65rem", background: "var(--bg-card-alt)", borderRadius: "var(--radius-md)", textAlign: "center" }}>
+                      <p style={{ fontSize: "0.65rem", color: "var(--text-secondary)", textTransform: "uppercase", marginBottom: "0.2rem" }}>
+                        Margen
+                      </p>
+                      <p style={{ fontSize: "1rem", fontWeight: 800, color: "var(--accent)", margin: 0 }}>
                         {margin}%
                       </p>
                     </div>
@@ -824,6 +923,23 @@ export function BusinessesClient() {
                           <strong style={{ color: "var(--color-income)" }}>{fmt(b.pockets.labor, b.currency)}</strong>
                         </div>
                       </div>
+                    </div>
+                  )}
+
+                  {/* Cross-business traceability */}
+                  {b.intercompanyCounterparties && b.intercompanyCounterparties.length > 0 && (
+                    <div style={{ background: "var(--surface-2)", padding: "0.625rem 0.75rem", borderRadius: "var(--radius-md)", display: "flex", flexDirection: "column", gap: "0.3rem" }}>
+                      <span style={{ fontSize: "0.7rem", fontWeight: 700, color: "var(--color-warning)", textTransform: "uppercase" }}>
+                        Cuentas con Otros Negocios
+                      </span>
+                      {b.intercompanyCounterparties.map(cp => (
+                        <div key={cp.businessId} style={{ display: "flex", justifyContent: "space-between", fontSize: "0.75rem" }}>
+                          <span>{cp.net > 0 ? `${cp.name} le debe a ${b.name}` : `${b.name} le debe a ${cp.name}`}</span>
+                          <strong style={{ color: cp.net > 0 ? "var(--color-income)" : "var(--color-expense)" }}>
+                            {cp.net > 0 ? "+" : "-"}{fmt(Math.abs(cp.net), b.currency)}
+                          </strong>
+                        </div>
+                      ))}
                     </div>
                   )}
 

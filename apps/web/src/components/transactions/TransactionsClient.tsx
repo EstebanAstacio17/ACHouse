@@ -16,8 +16,20 @@ import { useSafeBackdropClose } from "@/lib/useSafeBackdropClose";
 import { getTransactions, createTransaction, updateTransaction, deleteTransaction, confirmPendingTransaction } from "@/lib/actions/transactions";
 import { getAccounts, getCategories, getMembers } from "@/lib/actions/entities";
 import { getBusinessList } from "@/lib/actions/businesses-projects-loans";
+import { getAccountAvailableCents, isCreditAccountType, toCents } from "@/lib/finance/money";
+import { classifyTransaction } from "@/lib/finance/classify";
 
-// ─── Initial / Demo Data ───────────────────────────────────────────────────────
+// ─── Types ────────────────────────────────────────────────────────────────────
+export interface AccountOption {
+  id: string;
+  name: string;
+  type?: string;
+  balance?: string | number;
+  creditLimit?: string | number | null;
+  currency?: string;
+  businessId?: string | null;
+}
+
 export interface TransactionItem {
   id: string;
   description: string;
@@ -26,10 +38,13 @@ export interface TransactionItem {
   toAccount?: { id?: string; name: string } | null;
   member: { id?: string; displayName: string } | null;
   business?: { id?: string; name: string } | null;
+  fundingBusiness?: { id?: string; name: string } | null;
   type: "income" | "expense" | "transfer";
   amount: string;
   currency: string;
   date: Date;
+  dueDate?: Date | null;
+  counterparty?: string | null;
   status: "cleared" | "pending" | "reconciled";
   attachmentUrl?: string | null;
   isRecurring?: boolean;
@@ -60,7 +75,7 @@ const STATUS_CONFIG = {
   reconciled: { label: "Reconciliado", color: "var(--accent)" },
 };
 
-// ─── Modal de Confirmación de Cobro ──────────────────────────────────────────
+// ─── Modal de Confirmación / Abono (Por Cobrar y Por Pagar) ──────────────────
 function ConfirmCollectionModal({
   onClose,
   onConfirm,
@@ -68,22 +83,40 @@ function ConfirmCollectionModal({
   accountsList,
 }: {
   onClose: () => void;
-  onConfirm: (txId: string, accountId: string, depositDate: string) => Promise<void>;
+  onConfirm: (txId: string, accountId: string, depositDate: string, amount?: number) => Promise<void>;
   transaction: TransactionItem;
-  accountsList: Array<{ id: string; name: string; currency?: string }>;
+  accountsList: AccountOption[];
 }) {
+  const isPayable = transaction.type === "expense";
+  const maxAmount = parseFloat(transaction.amount || "0");
   const [selectedAccountId, setSelectedAccountId] = useState(
     transaction.account?.id || (accountsList[0]?.id ?? "")
   );
   const [depositDate, setDepositDate] = useState(format(new Date(), "yyyy-MM-dd"));
+  const [amountStr, setAmountStr] = useState(maxAmount.toFixed(2));
   const [isSubmitting, setIsSubmitting] = useState(false);
   const backdropProps = useSafeBackdropClose(onClose);
 
+  const selectedAcc = accountsList.find(a => a.id === selectedAccountId);
+  const numericAmount = parseFloat(amountStr) || 0;
+  const availCents = selectedAcc
+    ? getAccountAvailableCents({
+        id: selectedAcc.id,
+        name: selectedAcc.name,
+        type: selectedAcc.type || "checking",
+        balance: selectedAcc.balance ?? 0,
+        creditLimit: selectedAcc.creditLimit ?? 0,
+      })
+    : 0;
+  const insufficient = Boolean(isPayable && selectedAcc && toCents(numericAmount) > availCents);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (numericAmount <= 0 || numericAmount > maxAmount + 0.001 || insufficient) return;
     setIsSubmitting(true);
     try {
-      await onConfirm(transaction.id, selectedAccountId, depositDate);
+      const isPartial = numericAmount < maxAmount - 0.009;
+      await onConfirm(transaction.id, selectedAccountId, depositDate, isPartial ? numericAmount : undefined);
       onClose();
     } finally {
       setIsSubmitting(false);
@@ -99,53 +132,86 @@ function ConfirmCollectionModal({
       <div className="modal" style={{ width: "min(480px, 95vw)" }}>
         <div className="modal-header">
           <h2 style={{ fontWeight: 700, fontSize: "1.0625rem", display: "flex", alignItems: "center", gap: "0.5rem" }}>
-            <DollarSign size={20} color="var(--color-income)" /> Confirmar Ingreso / Cobro
+            <DollarSign size={20} color={isPayable ? "var(--color-expense)" : "var(--color-income)"} />
+            {isPayable ? "Registrar Pago / Abono (Por Pagar)" : "Confirmar Cobro / Abono (Por Cobrar)"}
           </h2>
           <button className="btn btn-ghost btn-icon" onClick={onClose}><X size={18} /></button>
         </div>
         <form onSubmit={handleSubmit}>
           <div className="modal-body" style={{ display: "flex", flexDirection: "column", gap: "1rem" }}>
-            <div style={{ background: "var(--color-income-dim)", border: "1px solid var(--border-subtle)", borderRadius: "var(--radius-md)", padding: "1rem" }}>
+            <div style={{ background: isPayable ? "var(--color-expense-dim)" : "var(--color-income-dim)", border: "1px solid var(--border-subtle)", borderRadius: "var(--radius-md)", padding: "1rem" }}>
               <p style={{ fontSize: "0.75rem", color: "var(--text-secondary)", marginBottom: "0.25rem", textTransform: "uppercase", fontWeight: 700 }}>
-                Monto que ingresa:
+                {isPayable ? "Saldo pendiente por pagar:" : "Saldo pendiente por cobrar:"}
               </p>
-              <p style={{ fontSize: "1.625rem", fontWeight: 800, color: "var(--color-income)" }}>
-                +{formatMoney(transaction.amount, transaction.currency)}
+              <p style={{ fontSize: "1.625rem", fontWeight: 800, color: isPayable ? "var(--color-expense)" : "var(--color-income)" }}>
+                {formatMoney(transaction.amount, transaction.currency)}
               </p>
               <p style={{ fontSize: "0.875rem", color: "var(--text-primary)", fontWeight: 600, marginTop: "0.35rem" }}>
-                {transaction.description} {transaction.business ? `· ${transaction.business.name}` : ""}
+                {transaction.description} {transaction.counterparty ? `· ${transaction.counterparty}` : ""} {transaction.business ? `· ${transaction.business.name}` : ""}
               </p>
             </div>
 
             <div className="form-group">
-              <label className="label">¿A qué cuenta ingresó el dinero? *</label>
+              <label className="label">{isPayable ? "¿De qué cuenta sale el dinero? *" : "¿A qué cuenta ingresó el dinero? *"}</label>
               <select
                 className="input"
                 value={selectedAccountId}
                 onChange={e => setSelectedAccountId(e.target.value)}
                 required
               >
-                {accountsList.map(a => (
-                  <option key={a.id} value={a.id}>{a.name} ({a.currency || "DOP"})</option>
-                ))}
+                {accountsList.map(a => {
+                  const avail = getAccountAvailableCents({
+                    id: a.id, name: a.name, type: a.type || "checking",
+                    balance: a.balance ?? 0, creditLimit: a.creditLimit ?? 0,
+                  }) / 100;
+                  const lbl = isCreditAccountType(a.type) ? "Disp." : "Saldo";
+                  return (
+                    <option key={a.id} value={a.id}>
+                      {a.name} ({lbl}: {formatMoney(avail, a.currency || "DOP")})
+                    </option>
+                  );
+                })}
               </select>
             </div>
 
-            <div className="form-group">
-              <label className="label">Fecha de recepción / depósito *</label>
-              <input
-                type="date"
-                className="input"
-                value={depositDate}
-                onChange={e => setDepositDate(e.target.value)}
-                required
-              />
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0.75rem" }}>
+              <div className="form-group">
+                <label className="label">Monto a {isPayable ? "pagar" : "cobrar"} (abono parcial) *</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0.01"
+                  max={maxAmount.toFixed(2)}
+                  className="input"
+                  value={amountStr}
+                  onChange={e => setAmountStr(e.target.value)}
+                  required
+                />
+              </div>
+              <div className="form-group">
+                <label className="label">Fecha *</label>
+                <input
+                  type="date"
+                  className="input"
+                  value={depositDate}
+                  onChange={e => setDepositDate(e.target.value)}
+                  required
+                />
+              </div>
             </div>
 
+            {insufficient && (
+              <div style={{ padding: "0.625rem 0.75rem", borderRadius: "var(--radius-sm)", background: "var(--color-expense-dim)", border: "1px solid var(--color-expense)", fontSize: "0.75rem", color: "var(--color-expense)" }}>
+                <strong>Balance insuficiente:</strong> "{selectedAcc?.name}" posee {formatMoney(availCents / 100, selectedAcc?.currency || transaction.currency)} y se requieren {formatMoney(numericAmount, transaction.currency)}. Registre primero un ingreso o transferencia.
+              </div>
+            )}
+
             <div style={{ display: "flex", alignItems: "flex-start", gap: "0.5rem", background: "var(--surface-2)", padding: "0.625rem 0.75rem", borderRadius: "var(--radius-sm)" }}>
-              <CheckCircle2 size={16} color="var(--color-income)" style={{ flexShrink: 0, marginTop: 2 }} />
+              <CheckCircle2 size={16} color={isPayable ? "var(--color-warning)" : "var(--color-income)"} style={{ flexShrink: 0, marginTop: 2 }} />
               <p style={{ fontSize: "0.75rem", color: "var(--text-secondary)", margin: 0, lineHeight: 1.4 }}>
-                Al confirmar, el estado cambiará a <strong>Conciliado</strong> y el balance de la cuenta seleccionada se incrementará exactamente en <strong>{formatMoney(transaction.amount, transaction.currency)}</strong>.
+                {numericAmount < maxAmount - 0.009
+                  ? `Se registrará un abono parcial de ${formatMoney(numericAmount, transaction.currency)} y quedarán pendientes ${formatMoney(maxAmount - numericAmount, transaction.currency)}.`
+                  : `Al confirmar, se liquidará completamente y el balance de "${selectedAcc?.name || "la cuenta"}" se actualizará en ${formatMoney(numericAmount, transaction.currency)}.`}
               </p>
             </div>
           </div>
@@ -153,8 +219,13 @@ function ConfirmCollectionModal({
             <button type="button" className="btn btn-secondary" onClick={onClose} disabled={isSubmitting}>
               Cancelar
             </button>
-            <button type="submit" className="btn btn-primary" disabled={isSubmitting} style={{ background: "var(--color-income)", borderColor: "var(--color-income)" }}>
-              <Check size={15} /> {isSubmitting ? "Confirmando..." : "Confirmar Recepción"}
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={isSubmitting || insufficient || numericAmount <= 0 || numericAmount > maxAmount + 0.001}
+              style={{ background: isPayable ? "var(--color-expense)" : "var(--color-income)", borderColor: isPayable ? "var(--color-expense)" : "var(--color-income)" }}
+            >
+              <Check size={15} /> {isSubmitting ? "Procesando..." : isPayable ? "Confirmar Pago" : "Confirmar Cobro"}
             </button>
           </div>
         </form>
@@ -205,7 +276,7 @@ function TransactionModal({
   onSave: (tx: Partial<TransactionItem>) => void;
   initialData?: TransactionItem | null;
   categoriesList: Array<{ id: string; name: string; color?: string; type?: "income" | "expense" }>;
-  accountsList: Array<{ id: string; name: string; currency?: string }>;
+  accountsList: AccountOption[];
   membersList: Array<{ id: string; displayName: string; clerkUserId?: string; isCurrentUser?: boolean }>;
   businessesList?: Array<{ id: string; name: string; type?: string }>;
   currentMemberId?: string;
@@ -276,6 +347,9 @@ function TransactionModal({
     toAccountId: initialData?.toAccount?.id || (accountsList[1]?.id || ""),
     memberId: initialMemberId,
     businessId: initialBusinessId,
+    fundingBusinessId: initialData?.fundingBusiness?.id ?? "",
+    dueDate: initialData?.dueDate ? format(initialData.dueDate, "yyyy-MM-dd") : "",
+    counterparty: initialData?.counterparty ?? "",
     conceptType: (initialData as any)?.conceptType ?? "",
     transferFlow: "expense" as "income" | "expense",
     status: initialData?.status ?? "cleared",
@@ -392,6 +466,39 @@ function TransactionModal({
     const selectedToAcc = accountsList.find(a => a.id === form.toAccountId);
     const selectedMem = membersList.find(m => m.id === form.memberId) || (membersList.length > 0 ? membersList[0] : null);
     const selectedBiz = businessesList.find(b => b.id === form.businessId) || null;
+    const selectedFundingBiz = businessesList.find(b => b.id === form.fundingBusinessId) || null;
+
+    // Auto-clasificar transferencia hacia tarjeta como pago de tarjeta (P1)
+    let resolvedConcept = form.conceptType || undefined;
+    if (
+      form.type === "transfer" &&
+      selectedAcc &&
+      selectedToAcc &&
+      !isCreditAccountType(selectedAcc.type) &&
+      isCreditAccountType(selectedToAcc.type) &&
+      !resolvedConcept
+    ) {
+      resolvedConcept = "card_payment";
+    }
+
+    // Validación previa en cliente (P2) cuando la transacción mueve fondos reales
+    if (form.status !== "pending" && selectedAcc && (form.type === "expense" || form.type === "transfer")) {
+      const availCents = getAccountAvailableCents({
+        id: selectedAcc.id,
+        name: selectedAcc.name,
+        type: selectedAcc.type || "checking",
+        balance: selectedAcc.balance ?? 0,
+        creditLimit: selectedAcc.creditLimit ?? 0,
+      });
+      const reqCents = toCents(amountNum);
+      if (!initialData && reqCents > availCents) {
+        const label = isCreditAccountType(selectedAcc.type) ? "crédito disponible" : "balance disponible";
+        toast.error(
+          `La cuenta "${selectedAcc.name}" no posee ${label} suficiente (${formatMoney(availCents / 100, selectedAcc.currency || householdCurrency)} disponible, ${formatMoney(amountNum, selectedAcc.currency || householdCurrency)} requerido). Registre primero el ingreso o la transferencia hacia esta cuenta.`
+        );
+        return;
+      }
+    }
 
     onSave({
       id: initialData?.id,
@@ -400,13 +507,16 @@ function TransactionModal({
       amount: amountNum.toFixed(2),
       currency: selectedAcc?.currency || householdCurrency || "DOP",
       date: new Date(form.date + "T12:00:00"),
+      dueDate: form.status === "pending" && form.dueDate ? new Date(form.dueDate + "T12:00:00") : null,
+      counterparty: form.counterparty?.trim() || null,
       status: form.status as any,
       category: selectedCat ? { id: selectedCat.id, name: selectedCat.name, color: selectedCat.color || "#6366f1" } : null,
       account: selectedAcc ? { id: selectedAcc.id, name: selectedAcc.name } : { name: "Principal" },
       toAccount: form.type === "transfer" && selectedToAcc ? { id: selectedToAcc.id, name: selectedToAcc.name } : null,
       member: selectedMem ? { id: selectedMem.id, displayName: selectedMem.displayName } : null,
       business: selectedBiz ? { id: selectedBiz.id, name: selectedBiz.name } : null,
-      conceptType: form.conceptType || undefined,
+      fundingBusiness: selectedFundingBiz ? { id: selectedFundingBiz.id, name: selectedFundingBiz.name } : null,
+      conceptType: resolvedConcept,
       isRecurring: form.isRecurring,
       recurringFrequency: form.isRecurring ? form.recurringFrequency : undefined,
       attachmentUrl: form.attachmentUrl || null,
@@ -552,26 +662,43 @@ function TransactionModal({
             </div>
 
             {form.status === "pending" && (
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  gap: "0.5rem",
-                  background: "var(--color-warning-dim)",
-                  border: "1px solid var(--border-subtle)",
-                  padding: "0.5rem 0.75rem",
-                  borderRadius: "var(--radius-md)",
-                  color: "var(--color-warning)",
-                  fontSize: "0.75rem",
-                  fontWeight: 500,
-                }}
-              >
-                <AlertCircle size={15} style={{ flexShrink: 0 }} />
-                <span>
-                  {form.type === "income"
-                    ? "Este ingreso se guardará como pendiente de cobro y NO afectará el balance de tus cuentas hasta que confirmes que el dinero fue recibido."
-                    : "Este egreso se registrará como pendiente y no afectará el balance hasta que confirmes el pago."}
-                </span>
+              <div style={{ display: "flex", flexDirection: "column", gap: "0.625rem" }}>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0.75rem" }}>
+                  <div className="form-group">
+                    <label className="label">Fecha de vencimiento</label>
+                    <input className="input" type="date" value={form.dueDate} onChange={e => set("dueDate", e.target.value)} />
+                  </div>
+                  <div className="form-group">
+                    <label className="label">{form.type === "income" ? "Cliente / Deudor" : "Proveedor / Acreedor"}</label>
+                    <input
+                      className="input"
+                      placeholder={form.type === "income" ? "Nombre del cliente..." : "Nombre del proveedor..."}
+                      value={form.counterparty}
+                      onChange={e => set("counterparty", e.target.value)}
+                    />
+                  </div>
+                </div>
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: "0.5rem",
+                    background: "var(--color-warning-dim)",
+                    border: "1px solid var(--border-subtle)",
+                    padding: "0.5rem 0.75rem",
+                    borderRadius: "var(--radius-md)",
+                    color: "var(--color-warning)",
+                    fontSize: "0.75rem",
+                    fontWeight: 500,
+                  }}
+                >
+                  <AlertCircle size={15} style={{ flexShrink: 0 }} />
+                  <span>
+                    {form.type === "income"
+                      ? "Este ingreso se guardará como pendiente por cobrar y NO afectará el balance hasta que confirmes el cobro."
+                      : "Este egreso se guardará como pendiente por pagar y NO afectará el balance hasta que confirmes el pago."}
+                  </span>
+                </div>
               </div>
             )}
 
@@ -586,9 +713,18 @@ function TransactionModal({
                       Cuenta Origen *
                     </label>
                     <select className="input" value={form.accountId} onChange={e => set("accountId", e.target.value)}>
-                      {accountsList.map(a => (
-                        <option key={a.id} value={a.id}>{a.name}</option>
-                      ))}
+                      {accountsList.map(a => {
+                        const avail = getAccountAvailableCents({
+                          id: a.id, name: a.name, type: a.type || "checking",
+                          balance: a.balance ?? 0, creditLimit: a.creditLimit ?? 0,
+                        }) / 100;
+                        const lbl = isCreditAccountType(a.type) ? "Disp." : "Saldo";
+                        return (
+                          <option key={a.id} value={a.id}>
+                            {a.name} ({lbl}: {formatMoney(avail, a.currency || householdCurrency)})
+                          </option>
+                        );
+                      })}
                     </select>
                   </div>
                   <div className="form-group">
@@ -597,9 +733,18 @@ function TransactionModal({
                       Cuenta Destino *
                     </label>
                     <select className="input" value={form.toAccountId} onChange={e => set("toAccountId", e.target.value)}>
-                      {accountsList.map(a => (
-                        <option key={a.id} value={a.id}>{a.name}</option>
-                      ))}
+                      {accountsList.map(a => {
+                        const avail = getAccountAvailableCents({
+                          id: a.id, name: a.name, type: a.type || "checking",
+                          balance: a.balance ?? 0, creditLimit: a.creditLimit ?? 0,
+                        }) / 100;
+                        const lbl = isCreditAccountType(a.type) ? "Disp." : "Saldo";
+                        return (
+                          <option key={a.id} value={a.id}>
+                            {a.name} ({lbl}: {formatMoney(avail, a.currency || householdCurrency)})
+                          </option>
+                        );
+                      })}
                     </select>
                   </div>
                 </div>
@@ -800,6 +945,31 @@ function TransactionModal({
                   </div>
                 </div>
 
+                {/* Funding Business (trazabilidad entre negocios, P3) */}
+                {businessesList.length > 0 && form.type === "expense" && (
+                  <div className="form-group">
+                    <label className="label">
+                      <ArrowLeftRight size={12} style={{ display: "inline", marginRight: 4 }} />
+                      ¿De qué negocio salió el dinero? (Trazabilidad opcional)
+                    </label>
+                    <select
+                      className="input"
+                      value={form.fundingBusinessId}
+                      onChange={e => set("fundingBusinessId", e.target.value)}
+                    >
+                      <option value="">(Mismo negocio / cuenta seleccionada)</option>
+                      {businessesList.map(b => (
+                        <option key={b.id} value={b.id}>Fondo de: {b.name}</option>
+                      ))}
+                    </select>
+                    {form.businessId && form.fundingBusinessId && form.businessId !== form.fundingBusinessId && (
+                      <p style={{ fontSize: "0.72rem", color: "var(--color-warning)", marginTop: 4 }}>
+                        Se registrará trazabilidad entre negocios: <strong>{businessesList.find(b => b.id === form.businessId)?.name}</strong> quedará debiéndole este monto a <strong>{businessesList.find(b => b.id === form.fundingBusinessId)?.name}</strong>.
+                      </p>
+                    )}
+                  </div>
+                )}
+
                 {/* Concept Pocket Selection */}
                 <div className="form-group">
                   <label className="label">
@@ -950,7 +1120,7 @@ export function TransactionsClient({
           }
         }
         const txAcc = initialAccounts?.find((a: any) => a.id === t.accountId) || t.account;
-        const resolvedCurr = (t.currency && t.currency !== "USD") ? t.currency : (txAcc?.currency || "DOP");
+        const resolvedCurr = t.currency || txAcc?.currency || initialCurrency || "DOP";
         return {
           id: t.id,
           description: t.description,
@@ -958,12 +1128,15 @@ export function TransactionsClient({
           amount: String(t.amount),
           currency: resolvedCurr,
           date: new Date(t.date),
+          dueDate: t.dueDate ? new Date(t.dueDate) : null,
+          counterparty: t.counterparty || null,
           status: t.status as any,
           category: t.category ? { id: t.category.id, name: t.category.name, color: t.category.color } : null,
           account: t.account ? { id: t.account.id, name: t.account.name } : { name: "Cuenta" },
           toAccount: (t.toAccount ? { id: t.toAccount.id, name: t.toAccount.name } : null) || (t.toAccountId && initialAccounts?.find((a: any) => a.id === t.toAccountId) ? { id: t.toAccountId, name: initialAccounts.find((a: any) => a.id === t.toAccountId)?.name } : null),
           member: t.member ? { id: t.member.id, displayName: formatMemberName(t.member.displayName) } : null,
           business: bizObj,
+          fundingBusiness: t.fundingBusiness ? { id: t.fundingBusiness.id, name: t.fundingBusiness.name } : null,
           conceptType: t.conceptType || null,
           costBreakdown: t.costBreakdown || null,
           quoteId: t.quoteId || null,
@@ -974,8 +1147,18 @@ export function TransactionsClient({
     }
     return INITIAL_TRANSACTIONS;
   });
-  const [accountsList, setAccountsList] = useState<Array<{ id: string; name: string; currency?: string }>>(() => {
-    return initialAccounts ? initialAccounts.map((a: any) => ({ id: a.id, name: a.name, currency: a.currency })) : [];
+  const [accountsList, setAccountsList] = useState<AccountOption[]>(() => {
+    return initialAccounts
+      ? initialAccounts.map((a: any) => ({
+          id: a.id,
+          name: a.name,
+          type: a.type,
+          balance: a.balance,
+          creditLimit: a.creditLimit,
+          currency: a.currency,
+          businessId: a.businessId,
+        }))
+      : [];
   });
   const [categoriesList, setCategoriesList] = useState<Array<{ id: string; name: string; color: string; type?: "income" | "expense" }>>(() => {
     return initialCategories ? initialCategories.map((c: any) => ({ id: c.id, name: c.name, color: c.color, type: c.type })) : [];
@@ -1096,7 +1279,15 @@ export function TransactionsClient({
     ]).then(([txs, accs, cats, mems, bizs]) => {
       if (!active) return;
       if (accs) {
-        setAccountsList(accs.map((a: any) => ({ id: a.id, name: a.name, currency: a.currency })));
+        setAccountsList(accs.map((a: any) => ({
+          id: a.id,
+          name: a.name,
+          type: a.type,
+          balance: a.balance,
+          creditLimit: a.creditLimit,
+          currency: a.currency,
+          businessId: a.businessId,
+        })));
       }
       if (cats) {
         setCategoriesList(cats.map((c: any) => ({ id: c.id, name: c.name, color: c.color, type: c.type })));
@@ -1134,7 +1325,7 @@ export function TransactionsClient({
               }
             }
             const txAcc = accs?.find((a: any) => a.id === t.accountId) || t.account;
-            const resolvedCurr = (t.currency && t.currency !== "USD") ? t.currency : (txAcc?.currency || "DOP");
+            const resolvedCurr = t.currency || txAcc?.currency || householdCurrency || "DOP";
             return {
               id: t.id,
               description: t.description,
@@ -1142,12 +1333,15 @@ export function TransactionsClient({
               amount: String(t.amount),
               currency: resolvedCurr,
               date: new Date(t.date),
+              dueDate: t.dueDate ? new Date(t.dueDate) : null,
+              counterparty: t.counterparty || null,
               status: t.status as any,
               category: t.category ? { id: t.category.id, name: t.category.name, color: t.category.color } : null,
               account: t.account ? { id: t.account.id, name: t.account.name } : { name: "Cuenta" },
               toAccount: (t.toAccount ? { id: t.toAccount.id, name: t.toAccount.name } : null) || (t.toAccountId && accs?.find((a: any) => a.id === t.toAccountId) ? { id: t.toAccountId, name: accs.find((a: any) => a.id === t.toAccountId)?.name } : null),
               member: t.member ? { id: t.member.id, displayName: formatMemberName(t.member.displayName) } : null,
               business: bizObj,
+              fundingBusiness: t.fundingBusiness ? { id: t.fundingBusiness.id, name: t.fundingBusiness.name } : null,
               conceptType: t.conceptType || null,
               costBreakdown: t.costBreakdown || null,
               quoteId: t.quoteId || null,
@@ -1232,50 +1426,119 @@ export function TransactionsClient({
     };
   }, [transactionsList]);
 
-  const totals = useMemo(() => ({
-    income: filtered.filter(t => t.type === "income" && t.status !== "pending").reduce((s, t) => s + parseFloat(t.amount), 0),
-    expense: filtered.filter(t => t.type === "expense" && t.status !== "pending").reduce((s, t) => s + parseFloat(t.amount), 0),
-    pending: filtered.filter(t => t.type === "income" && t.status === "pending").reduce((s, t) => s + parseFloat(t.amount), 0),
-  }), [filtered]);
+  const payableStats = useMemo(() => {
+    const list = transactionsList.filter(t => t.type === "expense" && t.status === "pending");
+    return {
+      count: list.length,
+      total: list.reduce((s, t) => s + parseFloat(t.amount || "0"), 0),
+    };
+  }, [transactionsList]);
+
+  const totals = useMemo(() => {
+    const accMap = new Map(accountsList.map(a => [a.id, { id: a.id, name: a.name, type: a.type || "checking", balance: a.balance ?? 0, creditLimit: a.creditLimit ?? 0 }]));
+    let incomeCents = 0;
+    let expenseCents = 0;
+    let pendingCents = 0;
+    let debtPayCents = 0;
+    for (const t of filtered) {
+      if (t.status === "pending") {
+        if (t.type === "income") pendingCents += toCents(t.amount);
+        continue;
+      }
+      const cls = classifyTransaction(
+        {
+          type: t.type,
+          amount: t.amount,
+          status: t.status,
+          accountId: t.account?.id || "",
+          toAccountId: t.toAccount?.id || null,
+          conceptType: t.conceptType,
+          costBreakdown: t.costBreakdown,
+        },
+        accMap
+      );
+      incomeCents += cls.pnlIncomeCents;
+      expenseCents += cls.pnlExpenseCents;
+      if (cls.nature === "debt_payment") debtPayCents += cls.principalPaidCents;
+    }
+    return {
+      income: incomeCents / 100,
+      expense: expenseCents / 100,
+      pending: pendingCents / 100,
+      debtPayments: debtPayCents / 100,
+    };
+  }, [filtered, accountsList]);
+
+  const refreshAccountsAndTxs = async () => {
+    try {
+      const [accs, txs] = await Promise.all([getAccounts(), getTransactions({ perPage: 0 })]);
+      if (accs) {
+        setAccountsList(accs.map((a: any) => ({
+          id: a.id,
+          name: a.name,
+          type: a.type,
+          balance: a.balance,
+          creditLimit: a.creditLimit,
+          currency: a.currency,
+          businessId: a.businessId,
+        })));
+      }
+      if (txs) {
+        setTransactionsList(
+          txs.map((t: any) => ({
+            id: t.id,
+            description: t.description,
+            type: t.type as any,
+            amount: String(t.amount),
+            currency: t.currency || householdCurrency || "DOP",
+            date: new Date(t.date),
+            dueDate: t.dueDate ? new Date(t.dueDate) : null,
+            counterparty: t.counterparty || null,
+            status: t.status as any,
+            category: t.category ? { id: t.category.id, name: t.category.name, color: t.category.color } : null,
+            account: t.account ? { id: t.account.id, name: t.account.name } : { name: "Cuenta" },
+            toAccount: t.toAccount ? { id: t.toAccount.id, name: t.toAccount.name } : null,
+            member: t.member ? { id: t.member.id, displayName: formatMemberName(t.member.displayName) } : null,
+            business: t.business ? { id: t.business.id, name: t.business.name } : null,
+            fundingBusiness: t.fundingBusiness ? { id: t.fundingBusiness.id, name: t.fundingBusiness.name } : null,
+            conceptType: t.conceptType || null,
+            costBreakdown: t.costBreakdown || null,
+            quoteId: t.quoteId || null,
+            isRecurring: t.isRecurring,
+          }))
+        );
+      }
+    } catch {}
+  };
 
   const fmt = (n: number | string, currency?: string) => {
     return formatMoney(n, currency || householdCurrency || "DOP");
   };
 
-  const handleConfirmCollection = async (txId: string, accountId: string, depositDate: string) => {
+  const handleConfirmCollection = async (txId: string, accountId: string, depositDate: string, partialAmount?: number) => {
     try {
-      const res = await confirmPendingTransaction(txId, { accountId, depositDate });
+      const res = await confirmPendingTransaction(txId, { accountId, depositDate, amount: partialAmount });
       if (!res || !res.success) {
-        toast.error(res?.error || "Error al confirmar la recepción del dinero");
+        toast.error(res?.error || "Error al confirmar la operación");
         return;
       }
-      const selectedAcc = accountsList.find(a => a.id === accountId);
-      setTransactionsList(prev =>
-        prev.map(t =>
-          t.id === txId
-            ? {
-                ...t,
-                status: "cleared",
-                account: selectedAcc ? { id: selectedAcc.id, name: selectedAcc.name } : t.account,
-                date: new Date(depositDate + "T12:00:00"),
-              }
-            : t
-        )
+      if ("warnings" in res && (res as any).warnings?.length) {
+        for (const w of (res as any).warnings) toast.info(w.message);
+      }
+      toast.success(
+        partialAmount
+          ? `Abono parcial de ${formatMoney(partialAmount, householdCurrency)} aplicado. Saldo actualizado.`
+          : "¡Operación confirmada! El saldo de la cuenta fue actualizado."
       );
-      toast.success("¡Cobro confirmado exitosamente! El saldo de la cuenta fue actualizado.");
+      await refreshAccountsAndTxs();
     } catch (err: any) {
-      toast.error(err?.message || "Error al confirmar el cobro");
+      toast.error(err?.message || "Error al confirmar la operación");
     }
   };
 
   const handleSaveTransaction = async (saved: Partial<TransactionItem>) => {
     try {
-      let resolvedBiz = saved.business;
-      if (!resolvedBiz && saved.category?.name && businessesList.length > 0) {
-        const match = businessesList.find(b => b.name.toLowerCase().trim() === saved.category?.name.toLowerCase().trim());
-        if (match) resolvedBiz = { id: match.id, name: match.name };
-      }
-
+      const resolvedBiz = saved.business || null;
       const txCurrency = saved.currency || accountsList.find(a => a.id === saved.account?.id)?.currency || householdCurrency || "DOP";
 
       if (saved.id) {
@@ -1286,8 +1549,12 @@ export function TransactionsClient({
           status: saved.status,
           categoryId: saved.category?.id || undefined,
           accountId: saved.account?.id || undefined,
+          toAccountId: saved.toAccount?.id || undefined,
           memberId: saved.member?.id || undefined,
           businessId: resolvedBiz?.id || undefined,
+          fundingBusinessId: saved.fundingBusiness?.id || null,
+          dueDate: saved.dueDate ? saved.dueDate.toISOString() : null,
+          counterparty: saved.counterparty ?? null,
           conceptType: saved.conceptType || undefined,
           date: saved.date ? saved.date.toISOString() : undefined,
         });
@@ -1295,7 +1562,9 @@ export function TransactionsClient({
           toast.error(res.error || "Error al actualizar la transacción");
           return;
         }
-        setTransactionsList(prev => prev.map(t => t.id === saved.id ? { ...t, ...saved, currency: txCurrency, business: resolvedBiz || null } as TransactionItem : t));
+        if ("warnings" in res && (res as any).warnings?.length) {
+          for (const w of (res as any).warnings) toast.info(w.message);
+        }
         toast.success("Transacción actualizada exitosamente");
       } else {
         const res = await createTransaction({
@@ -1303,11 +1572,14 @@ export function TransactionsClient({
           amount: parseFloat(saved.amount || "0"),
           type: saved.type!,
           currency: txCurrency,
-          accountId: saved.account?.id || (accountsList[0]?.id ?? ""),
+          accountId: saved.account?.id || "",
           toAccountId: saved.toAccount?.id || undefined,
           categoryId: saved.category?.id || undefined,
           memberId: saved.member?.id || undefined,
           businessId: resolvedBiz?.id || undefined,
+          fundingBusinessId: saved.fundingBusiness?.id || null,
+          dueDate: saved.dueDate ? saved.dueDate.toISOString() : null,
+          counterparty: saved.counterparty ?? null,
           conceptType: saved.conceptType || undefined,
           date: saved.date ? saved.date.toISOString() : new Date().toISOString(),
           status: saved.status || "cleared",
@@ -1317,30 +1589,18 @@ export function TransactionsClient({
           toast.error(res?.error || "Error al registrar la transacción");
           return;
         }
-        const created = res.transaction;
-        const newTx: TransactionItem = {
-          id: created.id,
-          description: created.description,
-          type: created.type as any,
-          amount: String(created.amount),
-          currency: created.currency || txCurrency,
-          date: new Date(created.date),
-          status: created.status as any,
-          category: saved.category || null,
-          account: saved.account || { name: "Principal" },
-          toAccount: saved.toAccount || null,
-          member: saved.member || null,
-          business: resolvedBiz || null,
-          isRecurring: created.isRecurring,
-          notes: saved.notes || undefined,
-        };
-        setTransactionsList(prev => [newTx, ...prev]);
+        if ("warnings" in res && (res as any).warnings?.length) {
+          for (const w of (res as any).warnings) toast.info(w.message);
+        }
         toast.success(
           saved.status === "pending"
-            ? "Transacción registrada como pendiente por cobrar"
+            ? saved.type === "expense"
+              ? "Registrado como pendiente por pagar"
+              : "Registrado como pendiente por cobrar"
             : "Transacción registrada exitosamente"
         );
       }
+      await refreshAccountsAndTxs();
     } catch (err: any) {
       toast.error(err?.message || "Error al registrar la transacción");
     }
@@ -1348,11 +1608,15 @@ export function TransactionsClient({
   };
 
   const handleDelete = async (id: string) => {
-    if (window.confirm("¿Seguro que deseas eliminar esta transacción?")) {
+    if (window.confirm("¿Seguro que deseas eliminar esta transacción? Se revertirán los saldos afectados.")) {
       try {
-        await deleteTransaction(id);
-        setTransactionsList(prev => prev.filter(t => t.id !== id));
-        toast.info("Transacción eliminada");
+        const res = await deleteTransaction(id);
+        if (res && !res.success) {
+          toast.error(res.error || "Error al eliminar");
+          return;
+        }
+        toast.info("Transacción eliminada y saldos revertidos");
+        await refreshAccountsAndTxs();
       } catch (err: any) {
         toast.error(err?.message || "Error al eliminar");
       }
@@ -1541,14 +1805,24 @@ export function TransactionsClient({
               sub: dateFilterMode === "month" ? (isCurrentMonth ? "Mes en curso" : `${MONTH_FULL[selectedMonth]} ${selectedYear}`) : "Efectivo y depositado",
             },
             {
-              label: "Por Cobrar / Pendiente",
+              label: "Por Cobrar",
               value: fmt(pendingStats.total, householdCurrency),
               color: "var(--color-warning)",
               bg: "var(--color-warning-dim)",
               icon: Clock,
-              sub: `${pendingStats.count} cobro${pendingStats.count === 1 ? "" : "s"} acumulados`,
-              badgeAction: () => { setFilterStatus(filterStatus === "pending" ? "all" : "pending"); setPage(1); },
-              badgeActive: filterStatus === "pending",
+              sub: `${pendingStats.count} cobro${pendingStats.count === 1 ? "" : "s"} pendiente${pendingStats.count === 1 ? "" : "s"}`,
+              badgeAction: () => { setFilterStatus(filterStatus === "pending" && filterType === "income" ? "all" : "pending"); setFilterType(filterStatus === "pending" && filterType === "income" ? "all" : "income"); setPage(1); },
+              badgeActive: filterStatus === "pending" && filterType === "income",
+            },
+            {
+              label: "Por Pagar",
+              value: fmt(payableStats.total, householdCurrency),
+              color: "var(--color-expense)",
+              bg: "var(--color-expense-dim)",
+              icon: AlertCircle,
+              sub: `${payableStats.count} obligación${payableStats.count === 1 ? "" : "es"} pendiente${payableStats.count === 1 ? "" : "s"}`,
+              badgeAction: () => { setFilterStatus(filterStatus === "pending" && filterType === "expense" ? "all" : "pending"); setFilterType(filterStatus === "pending" && filterType === "expense" ? "all" : "expense"); setPage(1); },
+              badgeActive: filterStatus === "pending" && filterType === "expense",
             },
             {
               label: dateFilterMode === "month" ? (isCurrentMonth ? "Gastos del Mes" : `Gastos (${MONTH_SHORT[selectedMonth]})`) : "Total Egresos",
@@ -1617,18 +1891,40 @@ export function TransactionsClient({
             />
           </div>
 
-          {/* Status Quick Pill: Por Cobrar */}
+          {/* Status Quick Pills: Por Cobrar / Por Pagar */}
           <button
-            onClick={() => { setFilterStatus(filterStatus === "pending" ? "all" : "pending"); setPage(1); }}
-            className={`btn btn-sm ${filterStatus === "pending" ? "btn-primary" : "btn-secondary"}`}
+            onClick={() => {
+              const active = filterStatus === "pending" && filterType === "income";
+              setFilterStatus(active ? "all" : "pending");
+              setFilterType(active ? "all" : "income");
+              setPage(1);
+            }}
+            className={`btn btn-sm ${filterStatus === "pending" && filterType === "income" ? "btn-primary" : "btn-secondary"}`}
             style={{
-              borderColor: filterStatus === "pending" ? "var(--color-warning)" : "var(--border-default)",
-              background: filterStatus === "pending" ? "var(--color-warning)" : undefined,
-              color: filterStatus === "pending" ? "#fff" : "var(--color-warning)",
+              borderColor: filterStatus === "pending" && filterType === "income" ? "var(--color-warning)" : "var(--border-default)",
+              background: filterStatus === "pending" && filterType === "income" ? "var(--color-warning)" : undefined,
+              color: filterStatus === "pending" && filterType === "income" ? "#fff" : "var(--color-warning)",
               fontWeight: 700,
             }}
           >
             <Clock size={13} /> Por Cobrar {pendingStats.count > 0 ? `(${pendingStats.count})` : ""}
+          </button>
+          <button
+            onClick={() => {
+              const active = filterStatus === "pending" && filterType === "expense";
+              setFilterStatus(active ? "all" : "pending");
+              setFilterType(active ? "all" : "expense");
+              setPage(1);
+            }}
+            className={`btn btn-sm ${filterStatus === "pending" && filterType === "expense" ? "btn-primary" : "btn-secondary"}`}
+            style={{
+              borderColor: filterStatus === "pending" && filterType === "expense" ? "var(--color-expense)" : "var(--border-default)",
+              background: filterStatus === "pending" && filterType === "expense" ? "var(--color-expense)" : undefined,
+              color: filterStatus === "pending" && filterType === "expense" ? "#fff" : "var(--color-expense)",
+              fontWeight: 700,
+            }}
+          >
+            <AlertCircle size={13} /> Por Pagar {payableStats.count > 0 ? `(${payableStats.count})` : ""}
           </button>
 
           {/* Type filters */}
@@ -1843,12 +2139,18 @@ export function TransactionsClient({
                                   <><Banknote size={10} /> Pago de Préstamo</>
                                 ) : tx.conceptType === "card_payment" ? (
                                   <><CreditCard size={10} /> Pago de Tarjeta</>
+                                ) : tx.conceptType === "opening_balance" ? (
+                                  <><Tag size={10} /> Saldo de Apertura (Neutro)</>
+                                ) : tx.conceptType === "balance_adjustment" ? (
+                                  <><Tag size={10} /> Ajuste Contable (Neutro)</>
+                                ) : tx.conceptType === "intercompany" ? (
+                                  <><ArrowLeftRight size={10} /> Entre Negocios (Neutro)</>
                                 ) : (
                                   <><Tag size={10} /> {tx.conceptType}</>
                                 )}
                               </span>
                             )}
-                            {isPending && tx.type === "income" && (
+                            {tx.fundingBusiness && tx.business && tx.fundingBusiness.id !== tx.business.id && (
                               <span style={{
                                 display: "inline-flex",
                                 alignItems: "center",
@@ -1856,11 +2158,28 @@ export function TransactionsClient({
                                 fontSize: "0.6875rem",
                                 background: "var(--color-warning-dim)",
                                 color: "var(--color-warning)",
+                                border: "1px solid rgba(245,158,11,0.3)",
+                                padding: "0.1rem 0.4rem",
+                                borderRadius: 4,
+                                fontWeight: 600
+                              }}>
+                                Pagado por: {tx.fundingBusiness.name}
+                              </span>
+                            )}
+                            {isPending && (
+                              <span style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 3,
+                                fontSize: "0.6875rem",
+                                background: tx.type === "expense" ? "var(--color-expense-dim)" : "var(--color-warning-dim)",
+                                color: tx.type === "expense" ? "var(--color-expense)" : "var(--color-warning)",
                                 padding: "0.1rem 0.4rem",
                                 borderRadius: 4,
                                 fontWeight: 700
                               }}>
-                                <Clock size={10} /> Por cobrar
+                                <Clock size={10} /> {tx.type === "expense" ? "Por pagar" : "Por cobrar"}
+                                {tx.dueDate ? ` · Vence ${format(tx.dueDate, "dd MMM", { locale: es })}` : ""}
                               </span>
                             )}
                             {tx.isRecurring && (
@@ -1939,9 +2258,9 @@ export function TransactionsClient({
                         <span style={{
                           fontSize: "0.75rem",
                           fontWeight: 700,
-                          color: isPending ? "var(--color-warning)" : statusCfg.color,
-                          background: isPending ? "var(--color-warning-dim)" : `${statusCfg.color}15`,
-                          border: isPending ? "1px solid var(--color-warning)" : "none",
+                          color: isPending ? (tx.type === "expense" ? "var(--color-expense)" : "var(--color-warning)") : statusCfg.color,
+                          background: isPending ? (tx.type === "expense" ? "var(--color-expense-dim)" : "var(--color-warning-dim)") : `${statusCfg.color}15`,
+                          border: isPending ? `1px solid ${tx.type === "expense" ? "var(--color-expense)" : "var(--color-warning)"}` : "none",
                           padding: "0.2rem 0.5rem",
                           borderRadius: 999,
                           display: "inline-flex",
@@ -1949,51 +2268,63 @@ export function TransactionsClient({
                           gap: "0.25rem"
                         }}>
                           {isPending && <Clock size={11} />}
-                          {statusCfg.label}
+                          {isPending ? (tx.type === "expense" ? "Pendiente por Pagar" : "Pendiente por Cobrar") : statusCfg.label}
                         </span>
                       </td>
                       <td style={{ textAlign: "right" }}>
-                        <span style={{
-                          fontWeight: 700,
-                          fontSize: "0.9375rem",
-                          color: isPending ? "var(--color-warning)" : typeCfg.color
-                        }}>
-                          {tx.type === "income" ? "+" : tx.type === "expense" ? "-" : ""}
-                          {fmt(Math.abs(parseFloat(tx.amount)), tx.currency || householdCurrency || "DOP")}
-                        </span>
+                        {(() => {
+                          const isAdjustment = tx.conceptType === "opening_balance" || tx.conceptType === "balance_adjustment" || tx.conceptType === "intercompany";
+                          const isCardPay = tx.conceptType === "card_payment" || (tx.type === "transfer" && tx.description.toLowerCase().includes("pago tarjeta"));
+                          const isOutflow = tx.type === "expense" || isCardPay;
+                          const color = isAdjustment
+                            ? "var(--text-secondary)"
+                            : isPending
+                              ? "var(--color-warning)"
+                              : isOutflow
+                                ? "var(--color-expense)"
+                                : typeCfg.color;
+                          const sign = isAdjustment ? "" : tx.type === "income" ? "+" : isOutflow ? "-" : "";
+                          return (
+                            <span style={{ fontWeight: 700, fontSize: "0.9375rem", color }}>
+                              {sign}{fmt(Math.abs(parseFloat(tx.amount)), tx.currency || householdCurrency || "DOP")}
+                            </span>
+                          );
+                        })()}
                       </td>
                       <td style={{ textAlign: "center" }}>
                         <div style={{ display: "flex", gap: "0.375rem", justifyContent: "center", alignItems: "center" }}>
-                          {isPending && tx.type === "income" && (
+                          {isPending && (tx.type === "income" || tx.type === "expense") && (
                             <button
                               className="btn btn-sm btn-primary"
                               style={{
                                 fontSize: "0.75rem",
                                 padding: "0.25rem 0.55rem",
                                 gap: "0.25rem",
-                                background: "var(--color-income)",
-                                borderColor: "var(--color-income)",
+                                background: tx.type === "expense" ? "var(--color-expense)" : "var(--color-income)",
+                                borderColor: tx.type === "expense" ? "var(--color-expense)" : "var(--color-income)",
                                 color: "#fff",
                                 fontWeight: 700,
                                 borderRadius: "var(--radius-sm)",
                               }}
-                              title="Confirmar recepción del dinero"
+                              title={tx.type === "expense" ? "Registrar pago o abono" : "Confirmar recepción o abono"}
                               onClick={() => setConfirmingItem(tx)}
                             >
-                              <CheckCircle2 size={13} /> Confirmar Cobro
+                              <CheckCircle2 size={13} /> {tx.type === "expense" ? "Pagar" : "Confirmar Cobro"}
                             </button>
                           )}
                           <button
                             className="btn btn-ghost btn-icon btn-sm"
-                            title="Editar"
+                            title={tx.status === "reconciled" ? "Bloqueada (reconciliada)" : "Editar"}
+                            disabled={tx.status === "reconciled"}
                             onClick={() => { setEditingItem(tx); setShowModal(true); }}
                           >
                             <Pencil size={13} />
                           </button>
                           <button
                             className="btn btn-ghost btn-icon btn-sm"
-                            title="Eliminar"
-                            style={{ color: "#f87171" }}
+                            title={tx.status === "reconciled" ? "Bloqueada (reconciliada)" : "Eliminar"}
+                            disabled={tx.status === "reconciled"}
+                            style={{ color: tx.status === "reconciled" ? "var(--text-muted)" : "#f87171" }}
                             onClick={() => handleDelete(tx.id)}
                           >
                             <Trash2 size={13} />

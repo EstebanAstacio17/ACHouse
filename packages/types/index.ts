@@ -85,7 +85,15 @@ export type ConceptType =
   | "profit_draw"
   | "operational_expense"
   | "income_sale"
-  | "transfer_draw";
+  | "transfer_draw"
+  | "card_payment"
+  | "loan_payment"
+  | "loan_disbursement"
+  | "opening_balance"
+  | "balance_adjustment"
+  | "intercompany"
+  | "cash_advance"
+  | "refund";
 
 export type Transaction = {
   id: string;
@@ -110,6 +118,11 @@ export type Transaction = {
   conceptType?: string | null;
   costBreakdown?: Record<string, any> | null;
   quoteId?: string | null;
+  fundingBusinessId?: string | null;
+  dueDate?: Date | null;
+  counterparty?: string | null;
+  relatedTransactionId?: string | null;
+  loanId?: string | null;
   createdBy: string;
   createdAt: Date;
   updatedAt: Date;
@@ -141,6 +154,12 @@ export const transactionSchema = z.object({
   conceptType: z.string().optional(),
   costBreakdown: z.record(z.any()).optional(),
   quoteId: z.string().optional(),
+  fundingBusinessId: z.string().nullable().optional(),
+  dueDate: z.string().nullable().optional(),
+  counterparty: z.string().max(120).nullable().optional(),
+  relatedTransactionId: z.string().nullable().optional(),
+  loanId: z.string().nullable().optional(),
+  exchangeRate: z.coerce.number().positive().nullable().optional(),
 });
 
 // ─── Category Types ───────────────────────────────────────────────────────────

@@ -10,6 +10,11 @@ import { headers } from "next/headers";
 import { z } from "zod";
 import { getActiveHouseholdId } from "@/lib/household";
 import { getTenantContext, requireWriter } from "@/lib/tenant";
+import { postTransaction } from "@/lib/finance/ledger-service";
+import { classifyTransaction } from "@/lib/finance/classify";
+import { centsToNumber, fromCents, getCreditCardState, isCreditAccountType, toCents } from "@/lib/finance/money";
+import { buildAccountsMap } from "@/lib/finance/metrics";
+import { buildAuditEntry } from "@/lib/ledger";
 
 async function resolveBaseUrl(): Promise<string> {
   // 1. Check request headers from incoming request
@@ -191,10 +196,12 @@ const accountSchema = z.object({
   currency: z.string().length(3).default("DOP"),
   ownerMemberId: z.string().nullable().optional(),
   businessId: z.string().nullable().optional(),
-  creditLimit: z.coerce.number().optional(),
+  creditLimit: z.coerce.number().min(0).optional(),
   statementDay: z.coerce.number().min(1).max(31).optional(),
   paymentDueDay: z.coerce.number().min(1).max(31).optional(),
-  minimumPayment: z.coerce.number().optional(),
+  minimumPayment: z.coerce.number().min(0).optional(),
+  /** Solo para tarjetas al crear: deuda inicial (>= 0). Se guarda como balance = -deuda vía opening_balance. */
+  initialDebt: z.coerce.number().min(0).optional(),
 });
 
 export async function getAccounts() {
@@ -210,53 +217,212 @@ export async function getAccounts() {
 }
 
 export async function createAccount(data: z.infer<typeof accountSchema>) {
-  const { householdId, role } = await getAuthContext();
-  if (role === "viewer") {
-    throw new Error("Los usuarios con rol lector no pueden crear cuentas");
-  }
+  const ctx = await requireWriter();
+  const { householdId } = ctx;
   const parsed = accountSchema.parse(data);
-  const [acc] = await db.insert(accounts).values({
-    householdId,
-    name: parsed.name,
-    type: parsed.type,
-    balance: parsed.balance.toString(),
-    currency: parsed.currency,
-    ownerMemberId: parsed.ownerMemberId || null,
-    businessId: parsed.businessId || null,
-    creditLimit: parsed.creditLimit?.toString() ?? null,
-    availableCredit: parsed.creditLimit?.toString() ?? null,
-    statementDay: parsed.statementDay ?? null,
-    paymentDueDay: parsed.paymentDueDay ?? null,
-    minimumPayment: parsed.minimumPayment?.toString() ?? null,
-    currentStatementBalance: "0",
-  }).returning();
+  const isCredit = parsed.type === "credit";
+  const creditLimitCents = isCredit ? Math.max(0, toCents(parsed.creditLimit ?? 0)) : 0;
+
+  // Para cuentas se inicia en 0.00 y cualquier saldo/deuda inicial se registra
+  // como una transacción `opening_balance` real para que conciliar NUNCA borre saldos iniciales (D5).
+  const [acc] = await db
+    .insert(accounts)
+    .values({
+      householdId,
+      name: parsed.name.trim(),
+      type: parsed.type,
+      balance: "0.00",
+      currency: parsed.currency.toUpperCase(),
+      ownerMemberId: parsed.ownerMemberId || null,
+      businessId: parsed.businessId || null,
+      creditLimit: isCredit ? fromCents(creditLimitCents) : null,
+      availableCredit: isCredit ? fromCents(creditLimitCents) : null,
+      statementDay: isCredit ? parsed.statementDay ?? null : null,
+      paymentDueDay: isCredit ? parsed.paymentDueDay ?? null : null,
+      minimumPayment: isCredit ? (parsed.minimumPayment !== undefined ? fromCents(toCents(parsed.minimumPayment)) : null) : null,
+      currentStatementBalance: "0.00",
+    })
+    .returning();
+
+  // Registrar saldo inicial o deuda inicial vía motor contable
+  if (isCredit) {
+    // D2: deuda inicial siempre es negativa en contabilidad.
+    // Acepta initialDebt explícito (>=0) o balance (si el usuario ingresó deuda positiva en UI legacy o negativo contable).
+    const rawDebtCents =
+      parsed.initialDebt !== undefined
+        ? Math.max(0, toCents(parsed.initialDebt))
+        : Math.abs(toCents(parsed.balance));
+
+    if (rawDebtCents > 0) {
+      await postTransaction(ctx, {
+        accountId: acc.id,
+        businessId: acc.businessId,
+        type: "expense",
+        amount: fromCents(rawDebtCents),
+        currency: acc.currency,
+        description: `Deuda inicial de tarjeta: ${acc.name}`,
+        date: new Date(),
+        status: "cleared",
+        conceptType: "opening_balance",
+        skipFundsCheck: true,
+      });
+    }
+  } else {
+    const initialCents = toCents(parsed.balance);
+    if (initialCents < 0) {
+      throw new Error("El saldo inicial de una cuenta de efectivo, corriente o ahorros no puede ser negativo.");
+    }
+    if (initialCents > 0) {
+      await postTransaction(ctx, {
+        accountId: acc.id,
+        businessId: acc.businessId,
+        type: "income",
+        amount: fromCents(initialCents),
+        currency: acc.currency,
+        description: `Saldo inicial de cuenta: ${acc.name}`,
+        date: new Date(),
+        status: "cleared",
+        conceptType: "opening_balance",
+        skipFundsCheck: true,
+      });
+    }
+  }
+
+  const refreshed = await db.query.accounts.findFirst({
+    where: and(eq(accounts.id, acc.id), eq(accounts.householdId, householdId)),
+  });
+
   revalidatePath("/dashboard/accounts");
-  return { success: true, account: acc };
+  revalidatePath("/dashboard/loans");
+  revalidatePath("/dashboard/transactions");
+  revalidatePath("/dashboard");
+  return { success: true, account: refreshed || acc };
 }
 
 export async function updateAccount(id: string, data: Partial<z.infer<typeof accountSchema>>) {
-  const { householdId, role } = await getAuthContext();
-  if (role === "viewer") {
-    throw new Error("Los usuarios con rol lector no pueden modificar cuentas");
+  const ctx = await requireWriter();
+  const { householdId } = ctx;
+
+  const current = await db.query.accounts.findFirst({
+    where: and(eq(accounts.id, id), eq(accounts.householdId, householdId), isNull(accounts.deletedAt)),
+  });
+  if (!current) {
+    throw new Error("Cuenta no encontrada en este hogar.");
   }
-  await db.update(accounts).set({
-    ...data,
-    balance: data.balance !== undefined ? data.balance.toString() : undefined,
-    ownerMemberId: data.ownerMemberId !== undefined ? (data.ownerMemberId || null) : undefined,
-    businessId: data.businessId !== undefined ? (data.businessId || null) : undefined,
-    creditLimit: data.creditLimit !== undefined ? data.creditLimit?.toString() : undefined,
-    minimumPayment: data.minimumPayment !== undefined ? data.minimumPayment?.toString() : undefined,
-    updatedAt: new Date(),
-  }).where(and(eq(accounts.id, id), eq(accounts.householdId, householdId)));
+
+  const nextType = data.type ?? current.type;
+  const isCredit = nextType === "credit";
+  const nextCreditLimit =
+    data.creditLimit !== undefined
+      ? fromCents(Math.max(0, toCents(data.creditLimit)))
+      : current.creditLimit;
+
+  const nextAvailableCredit = isCredit
+    ? fromCents(Math.max(0, toCents(nextCreditLimit)) + toCents(current.balance))
+    : null;
+
+  // D6: No se sobrescribe `balance` directamente aquí; usar `adjustAccountBalance()` con motivo obligatorio.
+  await db
+    .update(accounts)
+    .set({
+      name: data.name !== undefined ? data.name.trim() : current.name,
+      type: nextType as any,
+      currency: data.currency !== undefined ? data.currency.toUpperCase() : current.currency,
+      ownerMemberId: data.ownerMemberId !== undefined ? (data.ownerMemberId || null) : current.ownerMemberId,
+      businessId: data.businessId !== undefined ? (data.businessId || null) : current.businessId,
+      creditLimit: isCredit ? nextCreditLimit : null,
+      availableCredit: isCredit ? nextAvailableCredit : null,
+      statementDay: isCredit ? (data.statementDay !== undefined ? data.statementDay : current.statementDay) : null,
+      paymentDueDay: isCredit ? (data.paymentDueDay !== undefined ? data.paymentDueDay : current.paymentDueDay) : null,
+      minimumPayment: isCredit
+        ? data.minimumPayment !== undefined
+          ? fromCents(Math.max(0, toCents(data.minimumPayment)))
+          : current.minimumPayment
+        : null,
+      updatedAt: new Date(),
+    })
+    .where(and(eq(accounts.id, id), eq(accounts.householdId, householdId)));
+
   revalidatePath("/dashboard/accounts");
+  revalidatePath("/dashboard/loans");
+  revalidatePath("/dashboard");
   return { success: true };
 }
 
-export async function reconcileAllAccountBalances(options?: { applyFix?: boolean }) {
-  const { householdId, role, userId } = await getAuthContext();
-  if (role === "viewer") {
-    throw new Error("No tienes permisos para conciliar cuentas");
+/**
+ * Ajusta el saldo real de una cuenta (o la deuda de una tarjeta) generando una
+ * transacción `balance_adjustment` auditada con motivo obligatorio (corrige D6).
+ */
+export async function adjustAccountBalance(data: {
+  accountId: string;
+  targetBalance: number | string;
+  reason: string;
+}) {
+  const ctx = await requireWriter();
+  const reason = (data.reason || "").trim();
+  if (reason.length < 3) {
+    return { success: false, error: "Debes indicar un motivo claro para el ajuste contable." };
   }
+
+  const acc = await db.query.accounts.findFirst({
+    where: and(
+      eq(accounts.id, data.accountId),
+      eq(accounts.householdId, ctx.householdId),
+      isNull(accounts.deletedAt)
+    ),
+  });
+  if (!acc) {
+    return { success: false, error: "Cuenta no encontrada en este hogar." };
+  }
+
+  const currentCents = toCents(acc.balance);
+  const targetCents = toCents(data.targetBalance);
+
+  if (!isCreditAccountType(acc.type) && targetCents < 0) {
+    return { success: false, error: "El balance de una cuenta activo no puede ajustarse a un valor negativo." };
+  }
+  if (isCreditAccountType(acc.type)) {
+    const limitCents = Math.max(0, toCents(acc.creditLimit));
+    if (limitCents + targetCents < 0) {
+      return {
+        success: false,
+        error: `La deuda no puede superar el límite de crédito (${fromCents(limitCents)}).`,
+      };
+    }
+  }
+
+  const diffCents = targetCents - currentCents;
+  if (diffCents === 0) {
+    return { success: true, message: "El saldo ya coincide; no se requirió ajuste." };
+  }
+
+  const res = await postTransaction(ctx, {
+    accountId: acc.id,
+    businessId: acc.businessId,
+    type: diffCents > 0 ? "income" : "expense",
+    amount: fromCents(Math.abs(diffCents)),
+    currency: acc.currency,
+    description: `Ajuste contable (${acc.name}): ${reason}`,
+    date: new Date(),
+    status: "cleared",
+    conceptType: "balance_adjustment",
+    skipFundsCheck: true,
+  });
+
+  if (!res.success) {
+    return res;
+  }
+
+  revalidatePath("/dashboard/accounts");
+  revalidatePath("/dashboard/loans");
+  revalidatePath("/dashboard/transactions");
+  revalidatePath("/dashboard");
+  return { success: true, transaction: res.transaction };
+}
+
+export async function reconcileAllAccountBalances(options?: { applyFix?: boolean }) {
+  const ctx = await requireWriter();
+  const { householdId, userId } = ctx;
 
   const [accList, txList] = await Promise.all([
     db.query.accounts.findMany({
@@ -273,62 +439,84 @@ export async function reconcileAllAccountBalances(options?: { applyFix?: boolean
   const report = [];
 
   for (const acc of accList) {
-    const currentStoredBalance = parseFloat(acc.balance || "0");
-    let computedBalance = 0;
+    const storedCents = toCents(acc.balance);
+    let computedCents = 0;
 
     for (const tx of txList) {
       if (tx.status === "pending") continue;
-      const amt = parseFloat(tx.amount || "0");
+      const amtCents = Math.abs(toCents(tx.amount));
 
       if (tx.accountId === acc.id) {
         if (tx.type === "income") {
-          computedBalance += amt;
-        } else if (tx.type === "expense") {
-          computedBalance -= amt;
-        } else if (tx.type === "transfer") {
-          computedBalance -= amt;
+          computedCents += amtCents;
+        } else if (tx.type === "expense" || tx.type === "transfer") {
+          computedCents -= amtCents;
         }
       }
 
       if (tx.type === "transfer" && tx.toAccountId === acc.id) {
-        computedBalance += amt;
+        computedCents += amtCents;
       }
     }
 
-    const difference = computedBalance - currentStoredBalance;
-    const diffAbs = Math.abs(difference);
+    const diffCents = computedCents - storedCents;
+    const isCredit = isCreditAccountType(acc.type);
+    const limitCents = Math.max(0, toCents(acc.creditLimit));
+    const expectedAvailCents = isCredit ? limitCents + computedCents : null;
+    const storedAvailCents = isCredit ? toCents(acc.availableCredit) : null;
+    const availMismatch =
+      isCredit && expectedAvailCents !== null && storedAvailCents !== null && expectedAvailCents !== storedAvailCents;
 
     report.push({
       accountId: acc.id,
       accountName: acc.name,
-      storedBalance: currentStoredBalance,
-      computedBalance,
-      difference,
-      isReconciled: diffAbs < 0.01,
+      accountType: acc.type,
+      storedBalance: centsToNumber(storedCents),
+      computedBalance: centsToNumber(computedCents),
+      difference: centsToNumber(diffCents),
+      isReconciled: diffCents === 0 && !availMismatch,
     });
 
-    if (options?.applyFix && diffAbs >= 0.01) {
-      await db
-        .update(accounts)
-        .set({ balance: computedBalance.toFixed(2), updatedAt: new Date() })
-        .where(eq(accounts.id, acc.id));
-
-      await db.insert(reconciliationEntries).values({
-        id: createId(),
-        householdId,
-        accountId: acc.id,
-        date: new Date(),
-        expectedBalance: currentStoredBalance.toFixed(2),
-        actualBalance: computedBalance.toFixed(2),
-        difference: difference.toFixed(2),
-        notes: "Recálculo contable automático por transacciones históricas",
-        reconciledBy: userId,
-      });
+    if (options?.applyFix && (diffCents !== 0 || availMismatch)) {
+      await db.batch([
+        db
+          .update(accounts)
+          .set({
+            balance: fromCents(computedCents),
+            availableCredit: isCredit ? fromCents(limitCents + computedCents) : acc.availableCredit,
+            updatedAt: new Date(),
+          })
+          .where(and(eq(accounts.id, acc.id), eq(accounts.householdId, householdId))),
+        db.insert(reconciliationEntries).values({
+          id: createId(),
+          householdId,
+          accountId: acc.id,
+          date: new Date(),
+          expectedBalance: fromCents(storedCents),
+          actualBalance: fromCents(computedCents),
+          difference: fromCents(diffCents),
+          notes: "Recálculo contable automático basado en transacciones históricas (incluye saldos iniciales y ajustes)",
+          reconciledBy: userId,
+        }),
+        buildAuditEntry({
+          householdId,
+          memberId: ctx.member?.id,
+          action: "reconcile",
+          entityType: "account",
+          entityId: acc.id,
+          oldValues: { balance: fromCents(storedCents), availableCredit: acc.availableCredit },
+          newValues: {
+            balance: fromCents(computedCents),
+            availableCredit: isCredit ? fromCents(limitCents + computedCents) : null,
+          },
+        }),
+      ] as any);
     }
   }
 
   if (options?.applyFix) {
     revalidatePath("/dashboard/accounts");
+    revalidatePath("/dashboard/loans");
     revalidatePath("/dashboard");
   }
   return { success: true, report };
@@ -349,7 +537,7 @@ export async function deleteAccount(id: string) {
 export async function getMembers() {
   const { userId, householdId } = await getAuthContext();
 
-  const [members, invitations, txs, bizList, allCats] = await Promise.all([
+  const [members, invitations, txs, bizList, accList] = await Promise.all([
     db.query.householdMembers.findMany({
       where: and(eq(householdMembers.householdId, householdId), eq(householdMembers.isActive, true)),
       with: { incomeSources: true },
@@ -370,10 +558,11 @@ export async function getMembers() {
     db.query.businesses.findMany({
       where: and(eq(businesses.householdId, householdId), isNull(businesses.deletedAt)),
     }),
-    db.query.categories.findMany({
-      where: and(eq(categories.householdId, householdId), isNull(categories.deletedAt)),
+    db.query.accounts.findMany({
+      where: and(eq(accounts.householdId, householdId), isNull(accounts.deletedAt)),
     }),
   ]);
+  const accMap = buildAccountsMap(accList);
 
   const isRoleOrGenericName = (name?: string | null) => {
     if (!name || !name.trim()) return true;
@@ -471,47 +660,43 @@ export async function getMembers() {
         bizList.filter((b) => memberBizNames.has(b.name.toLowerCase().trim())).map((b) => b.id)
       );
 
-      // Find all transactions directly belonging to member OR to businesses owned by this member
+      // Find all transactions directly belonging to member OR to businesses linked to this member
       const memberTxs = txs.filter((t) => {
         if (t.memberId === m.id) return true;
         if (t.businessId && memberBizIds.has(t.businessId)) return true;
-        if (t.category?.name && memberBizNames.has(t.category.name.toLowerCase().trim())) return true;
         return false;
       });
 
-      const isIncomeTx = (t: (typeof txs)[0]) =>
-        t.type === "income" || (t.type === "transfer" && t.category?.type === "income");
+      // D7: Usar el clasificador único (transferencias y pagos de tarjeta NO se cuentan como gasto P&L)
+      let monthlyIncomeCents = 0;
+      let monthlyExpensesCents = 0;
+      for (const t of memberTxs) {
+        const cls = classifyTransaction(t, accMap);
+        monthlyIncomeCents += cls.pnlIncomeCents;
+        monthlyExpensesCents += cls.pnlExpenseCents;
+      }
+      const monthlyIncome = centsToNumber(monthlyIncomeCents);
+      const monthlyExpenses = centsToNumber(monthlyExpensesCents);
 
-      const isExpenseTx = (t: (typeof txs)[0]) =>
-        t.type === "expense" || (t.type === "transfer" && t.category?.type !== "income");
-
-      const monthlyIncome = memberTxs
-        .filter(isIncomeTx)
-        .reduce((sum, t) => sum + parseFloat(t.amount || "0"), 0);
-
-      const monthlyExpenses = memberTxs
-        .filter(isExpenseTx)
-        .reduce((sum, t) => sum + parseFloat(t.amount || "0"), 0);
-
-      // Enrich each income source with actual income and expenses from transactions
+      // Enrich each income source with actual income and expenses from transactions (vía businessId + classifyTransaction)
       const enrichedSources = activeSources.map((src: any) => {
         const srcNameClean = src.name.toLowerCase().trim();
         const matchingBiz = bizList.find((b) => b.name.toLowerCase().trim() === srcNameClean);
 
         const srcTxs = txs.filter((t) => {
-          if (t.memberId === m.id && t.category?.name?.toLowerCase().trim() === srcNameClean) return true;
           if (matchingBiz && t.businessId === matchingBiz.id) return true;
-          if (t.category?.name?.toLowerCase().trim() === srcNameClean) return true;
           return false;
         });
 
-        const actualIncome = srcTxs
-          .filter(isIncomeTx)
-          .reduce((sum, t) => sum + parseFloat(t.amount || "0"), 0);
-
-        const actualExpenses = srcTxs
-          .filter(isExpenseTx)
-          .reduce((sum, t) => sum + parseFloat(t.amount || "0"), 0);
+        let actualIncomeCents = 0;
+        let actualExpensesCents = 0;
+        for (const t of srcTxs) {
+          const cls = classifyTransaction(t, accMap);
+          actualIncomeCents += cls.pnlIncomeCents;
+          actualExpensesCents += cls.pnlExpenseCents;
+        }
+        const actualIncome = centsToNumber(actualIncomeCents);
+        const actualExpenses = centsToNumber(actualExpensesCents);
 
         return {
           id: src.id,

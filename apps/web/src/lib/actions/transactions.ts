@@ -1,43 +1,69 @@
 "use server";
 
-import { auth } from "@clerk/nextjs/server";
 import { db } from "@achouse/db";
 import {
   transactions,
-  categories,
   accounts,
-  householdMembers,
-  businesses,
+  loans,
+  households,
 } from "@achouse/db/schema";
-import { eq, and, desc, gte, lte, ilike, isNull, sql } from "drizzle-orm";
+import { eq, and, desc, gte, lte, ilike, isNull } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { transactionSchema } from "@achouse/types";
-import { getActiveHouseholdId } from "@/lib/household";
-import { createId } from "@paralleldrive/cuid2";
-import { getTenantContext, requireWriter } from "@/lib/tenant";
-import { buildBalanceAdjustment, calculateBalanceEffects, buildAuditEntry } from "@/lib/ledger";
+import { getTenantContext, requireAdmin, requireWriter } from "@/lib/tenant";
+import {
+  amendTransaction,
+  postTransaction,
+  reverseTransaction,
+  settlePending,
+  unreconcileTransactionByAdmin,
+} from "@/lib/finance/ledger-service";
+import {
+  buildAccountsMap,
+  computeHouseholdPosition,
+  computePeriodMetrics,
+} from "@/lib/finance/metrics";
+import { centsToNumber } from "@/lib/finance/money";
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
-async function getAuthenticatedMember(requireWrite = false) {
+function serializeTx(t: any) {
+  return {
+    id: t.id,
+    description: t.description,
+    type: t.type,
+    amount: String(t.amount),
+    currency: t.currency,
+    date: t.date instanceof Date ? t.date.toISOString() : String(t.date),
+    dueDate: t.dueDate ? (t.dueDate instanceof Date ? t.dueDate.toISOString() : String(t.dueDate)) : null,
+    counterparty: t.counterparty ?? null,
+    status: t.status,
+    isRecurring: t.isRecurring,
+    accountId: t.accountId,
+    categoryId: t.categoryId,
+    memberId: t.memberId,
+    businessId: t.businessId,
+    fundingBusinessId: t.fundingBusinessId ?? null,
+    toAccountId: t.toAccountId,
+    conceptType: t.conceptType ?? null,
+    costBreakdown: t.costBreakdown ?? null,
+    loanId: t.loanId ?? null,
+    relatedTransactionId: t.relatedTransactionId ?? null,
+  };
+}
+
+function revalidateFinancePaths() {
   try {
-    const ctx = requireWrite ? await requireWriter() : await getTenantContext();
-    return {
-      userId: ctx.userId,
-      householdId: ctx.householdId,
-      member: ctx.member,
-      role: ctx.role,
-      error: null,
-    };
-  } catch (err: any) {
-    return {
-      userId: null,
-      householdId: null,
-      member: null,
-      role: null,
-      error: err?.message || "No autorizado o sin permisos suficientes",
-    };
+    revalidatePath("/dashboard");
+    revalidatePath("/dashboard/transactions");
+    revalidatePath("/dashboard/accounts");
+    revalidatePath("/dashboard/loans");
+    revalidatePath("/dashboard/businesses");
+    revalidatePath("/dashboard/members");
+    revalidatePath("/dashboard/reports");
+  } catch (revErr) {
+    console.warn("revalidatePath warning:", revErr);
   }
 }
 
@@ -47,20 +73,25 @@ export async function getTransactions(filters?: {
   startDate?: string;
   endDate?: string;
   type?: string;
+  status?: string;
   categoryId?: string;
   memberId?: string;
   accountId?: string;
   businessId?: string;
+  fundingBusinessId?: string;
   conceptType?: string;
   search?: string;
   page?: number;
   perPage?: number;
 }) {
-  const authCtx = await getAuthenticatedMember();
-  if (authCtx.error || !authCtx.householdId) {
+  let householdId: string;
+  try {
+    const ctx = await getTenantContext();
+    householdId = ctx.householdId;
+  } catch {
     return [];
   }
-  const { householdId } = authCtx;
+
   const isAll = filters?.perPage === 0 || filters?.perPage === -1;
   const page = filters?.page ?? 1;
   const perPage = isAll ? 5000 : (filters?.perPage ?? 50);
@@ -80,6 +111,9 @@ export async function getTransactions(filters?: {
   if (filters?.type) {
     conditions.push(eq(transactions.type, filters.type as any));
   }
+  if (filters?.status) {
+    conditions.push(eq(transactions.status, filters.status as any));
+  }
   if (filters?.categoryId) {
     conditions.push(eq(transactions.categoryId, filters.categoryId));
   }
@@ -91,6 +125,9 @@ export async function getTransactions(filters?: {
   }
   if (filters?.businessId) {
     conditions.push(eq(transactions.businessId, filters.businessId));
+  }
+  if (filters?.fundingBusinessId) {
+    conditions.push(eq(transactions.fundingBusinessId, filters.fundingBusinessId));
   }
   if (filters?.conceptType) {
     conditions.push(eq(transactions.conceptType, filters.conceptType));
@@ -110,6 +147,8 @@ export async function getTransactions(filters?: {
       toAccount: true,
       member: true,
       business: true,
+      fundingBusiness: true,
+      loan: true,
     },
   });
 
@@ -118,185 +157,58 @@ export async function getTransactions(filters?: {
 
 export async function createTransaction(data: z.input<typeof transactionSchema>) {
   try {
-    const authCtx = await getAuthenticatedMember(true);
-    if (authCtx.error || !authCtx.householdId || !authCtx.userId) {
-      return { success: false, error: authCtx.error || "No autorizado o sin hogar activo" };
-    }
-    const { householdId, userId, member } = authCtx;
+    const ctx = await requireWriter();
 
     const parsedResult = transactionSchema.safeParse(data);
     if (!parsedResult.success) {
       const errorMsg = parsedResult.error.issues[0]?.message || "Datos de transacción inválidos";
-      return { success: false, error: errorMsg };
+      return { success: false, code: "VALIDATION_ERROR", error: errorMsg };
     }
     const parsed = parsedResult.data;
 
-    // 1. Verify account belongs to this household (BOLA protection)
-    let account = await db.query.accounts.findFirst({
-      where: and(eq(accounts.id, parsed.accountId), eq(accounts.householdId, householdId)),
+    const result = await postTransaction(ctx, {
+      accountId: parsed.accountId,
+      toAccountId: parsed.toAccountId ?? null,
+      categoryId: parsed.categoryId ?? null,
+      memberId: parsed.memberId ?? null,
+      businessId: parsed.businessId ?? null,
+      fundingBusinessId: parsed.fundingBusinessId ?? null,
+      projectId: parsed.projectId ?? null,
+      type: parsed.type,
+      amount: parsed.amount,
+      currency: data.currency || parsed.currency,
+      exchangeRate: parsed.exchangeRate ?? null,
+      description: parsed.description,
+      date: parsed.date,
+      dueDate: parsed.dueDate ?? null,
+      counterparty: parsed.counterparty ?? null,
+      referenceNo: parsed.referenceNo ?? null,
+      status: parsed.status,
+      isRecurring: parsed.isRecurring,
+      conceptType: parsed.conceptType ?? null,
+      costBreakdown: parsed.costBreakdown ?? null,
+      quoteId: parsed.quoteId ?? null,
+      loanId: parsed.loanId ?? null,
+      relatedTransactionId: parsed.relatedTransactionId ?? null,
     });
 
-    // Fallback: if specified account is not found, fallback to first active account in household
-    if (!account) {
-      const fallbackAccount = await db.query.accounts.findFirst({
-        where: and(
-          eq(accounts.householdId, householdId),
-          eq(accounts.isActive, true),
-          isNull(accounts.deletedAt)
-        ),
-      });
-      if (!fallbackAccount) {
-        return { success: false, error: "No se encontró una cuenta activa disponible para esta transacción." };
-      }
-      account = fallbackAccount;
+    if (!result.success) {
+      return result;
     }
 
-    // 2. Validate category and business with bidirectional correlation
-    let categoryId: string | null = parsed.categoryId ?? null;
-    let businessId: string | null = parsed.businessId ?? null;
-
-    const [householdBizs, householdCats] = await Promise.all([
-      db.query.businesses.findMany({
-        where: and(eq(businesses.householdId, householdId), isNull(businesses.deletedAt)),
-      }),
-      db.query.categories.findMany({
-        where: and(eq(categories.householdId, householdId), isNull(categories.deletedAt)),
-      }),
-    ]);
-
-    if (categoryId) {
-      const cat = householdCats.find(c => c.id === categoryId);
-      if (!cat) {
-        categoryId = null;
-      } else if (!businessId) {
-        // If category belongs to a business, link businessId automatically
-        const matchingBiz = householdBizs.find(
-          b => b.name.toLowerCase().trim() === cat.name.toLowerCase().trim()
-        );
-        if (matchingBiz) {
-          businessId = matchingBiz.id;
-        }
-      }
-    }
-
-    if (businessId) {
-      const biz = householdBizs.find(b => b.id === businessId);
-      if (biz) {
-        // If category is not set, or if category doesn't match business, find the matching business category
-        const targetType = parsed.type === "income" ? "income" : "expense";
-        const currentCat = categoryId ? householdCats.find(c => c.id === categoryId) : null;
-
-        // If no category was selected or the current category is not for this business and type
-        if (!currentCat) {
-          const matchingCat = householdCats.find(
-            c => c.name.toLowerCase().trim() === biz.name.toLowerCase().trim() && c.type === targetType
-          );
-          if (matchingCat) {
-            categoryId = matchingCat.id;
-          }
-        }
-      }
-    }
-
-    // 3. Member ID
-    let memberId: string | null = parsed.memberId ?? member?.id ?? null;
-    if (memberId) {
-      const mem = await db.query.householdMembers.findFirst({
-        where: and(
-          eq(householdMembers.id, memberId),
-          eq(householdMembers.householdId, householdId)
-        ),
-      });
-      if (!mem) {
-        memberId = member?.id ?? null;
-      }
-    }
-
-    // 4. Insert transaction and apply balance changes atomically in a single batch
-    const newTxId = createId();
-    const insertTxStmt = db
-      .insert(transactions)
-      .values({
-        id: newTxId,
-        householdId,
-        accountId: account.id,
-        categoryId,
-        memberId,
-        businessId,
-        projectId: parsed.projectId ?? null,
-        type: parsed.type,
-        amount: parsed.amount.toString(),
-        currency: data.currency || account.currency || parsed.currency || "DOP",
-        description: parsed.description,
-        date: new Date(parsed.date),
-        referenceNo: parsed.referenceNo ?? null,
-        status: parsed.status,
-        isRecurring: parsed.isRecurring,
-        toAccountId: parsed.toAccountId ?? null,
-        conceptType: parsed.conceptType ?? null,
-        costBreakdown: parsed.costBreakdown ?? null,
-        quoteId: parsed.quoteId ?? null,
-        createdBy: userId,
-      })
-      .returning();
-
-    const batchStatements: any[] = [insertTxStmt];
-
-    // 5. Balance adjustment calculated atomically at the Postgres level
-    if (parsed.status !== "pending") {
-      const effects = calculateBalanceEffects({
-        type: parsed.type,
-        amount: parsed.amount,
-        accountId: account.id,
-        toAccountId: parsed.toAccountId,
-      });
-      for (const eff of effects) {
-        batchStatements.push(buildBalanceAdjustment(householdId, eff.accountId, eff.delta));
-      }
-    }
-
-    batchStatements.push(
-      buildAuditEntry({
-        householdId,
-        memberId,
-        action: "create",
-        entityType: "transaction",
-        entityId: newTxId,
-        newValues: { description: parsed.description, amount: parsed.amount, type: parsed.type },
-      })
-    );
-
-    const [insertedRows] = await db.batch(batchStatements as any);
-    const insertedTx = (insertedRows as any)[0];
-
-    try {
-      revalidatePath("/dashboard");
-      revalidatePath("/dashboard/transactions");
-      revalidatePath("/dashboard/businesses");
-    } catch (revErr) {
-      console.warn("revalidatePath warning:", revErr);
-    }
-
-    const serializedTx = {
-      id: insertedTx.id,
-      description: insertedTx.description,
-      type: insertedTx.type,
-      amount: String(insertedTx.amount),
-      currency: insertedTx.currency,
-      date: insertedTx.date instanceof Date ? insertedTx.date.toISOString() : String(insertedTx.date),
-      status: insertedTx.status,
-      isRecurring: insertedTx.isRecurring,
-      accountId: insertedTx.accountId,
-      categoryId: insertedTx.categoryId,
-      memberId: insertedTx.memberId,
-      businessId: insertedTx.businessId,
-      toAccountId: insertedTx.toAccountId,
+    revalidateFinancePaths();
+    return {
+      success: true,
+      transaction: serializeTx(result.transaction),
+      warnings: result.warnings,
     };
-
-    return { success: true, transaction: serializedTx };
   } catch (err: any) {
     console.error("Error in createTransaction:", err);
-    return { success: false, error: err?.message || "Error al registrar la transacción" };
+    return {
+      success: false,
+      code: "INTERNAL_ERROR",
+      error: err?.message || "Error al registrar la transacción",
+    };
   }
 }
 
@@ -304,367 +216,217 @@ export async function confirmPendingTransaction(
   id: string,
   options?: {
     accountId?: string;
+    amount?: number | string;
     depositDate?: string;
+    fundingBusinessId?: string | null;
     notes?: string;
   }
 ) {
   try {
-    const authCtx = await getAuthenticatedMember(true);
-    if (authCtx.error || !authCtx.householdId) {
-      return { success: false, error: authCtx.error || "No autorizado" };
-    }
-    const { householdId } = authCtx;
-
-    const existing = await db.query.transactions.findFirst({
-      where: and(eq(transactions.id, id), eq(transactions.householdId, householdId), isNull(transactions.deletedAt)),
+    const ctx = await requireWriter();
+    const result = await settlePending(ctx, id, {
+      accountId: options?.accountId,
+      amount: options?.amount,
+      date: options?.depositDate,
+      fundingBusinessId: options?.fundingBusinessId,
+      notes: options?.notes,
     });
 
-    if (!existing) {
-      return { success: false, error: "Transacción no encontrada" };
+    if (!result.success) {
+      return result;
     }
 
-    if (existing.status !== "pending") {
-      return { success: false, error: "La transacción ya fue confirmada anteriormente" };
-    }
-
-    const targetAccountId = options?.accountId || existing.accountId;
-    const targetAccount = await db.query.accounts.findFirst({
-      where: and(eq(accounts.id, targetAccountId), eq(accounts.householdId, householdId)),
-    });
-
-    if (!targetAccount) {
-      return { success: false, error: "Cuenta de depósito no encontrada" };
-    }
-
-    const confirmedDate = options?.depositDate ? new Date(options.depositDate) : new Date();
-
-    const updateTxStmt = db
-      .update(transactions)
-      .set({
-        status: "cleared",
-        accountId: targetAccountId,
-        date: confirmedDate,
-        updatedAt: new Date(),
-      })
-      .where(and(eq(transactions.id, id), eq(transactions.householdId, householdId)))
-      .returning();
-
-    const effects = calculateBalanceEffects({
-      type: existing.type,
-      amount: existing.amount,
-      accountId: targetAccountId,
-      toAccountId: existing.toAccountId,
-    });
-
-    const batchStatements: any[] = [updateTxStmt];
-    for (const eff of effects) {
-      batchStatements.push(buildBalanceAdjustment(householdId, eff.accountId, eff.delta));
-    }
-    batchStatements.push(
-      buildAuditEntry({
-        householdId,
-        memberId: authCtx.member?.id,
-        action: "update",
-        entityType: "transaction",
-        entityId: id,
-        newValues: { status: "cleared", accountId: targetAccountId },
-      })
-    );
-
-    const [updatedRows] = await db.batch(batchStatements as any);
-    const updated = (updatedRows as any)[0];
-
-    try {
-      revalidatePath("/dashboard");
-      revalidatePath("/dashboard/transactions");
-      revalidatePath("/dashboard/businesses");
-    } catch (revErr) {
-      console.warn("revalidatePath warning:", revErr);
-    }
-
-    return { success: true, transaction: updated };
+    revalidateFinancePaths();
+    return {
+      success: true,
+      transaction: result.transaction ? serializeTx(result.transaction) : null,
+      warnings: result.warnings,
+    };
   } catch (err: any) {
     console.error("Error in confirmPendingTransaction:", err);
-    return { success: false, error: err?.message || "Error al confirmar la recepción del dinero" };
+    return {
+      success: false,
+      code: "INTERNAL_ERROR",
+      error: err?.message || "Error al confirmar la transacción pendiente",
+    };
   }
 }
 
-export async function updateTransaction(id: string, data: Partial<z.infer<typeof transactionSchema>>) {
+export async function updateTransaction(
+  id: string,
+  data: Partial<z.input<typeof transactionSchema>>
+) {
   try {
-    const authCtx = await getAuthenticatedMember(true);
-    if (authCtx.error || !authCtx.householdId) {
-      return { success: false, error: authCtx.error || "No autorizado" };
-    }
-    const { householdId } = authCtx;
-
-    const existing = await db.query.transactions.findFirst({
-      where: and(eq(transactions.id, id), eq(transactions.householdId, householdId)),
+    const ctx = await requireWriter();
+    const result = await amendTransaction(ctx, id, {
+      accountId: data.accountId,
+      toAccountId: data.toAccountId,
+      categoryId: data.categoryId,
+      businessId: data.businessId,
+      fundingBusinessId: data.fundingBusinessId,
+      memberId: data.memberId,
+      type: data.type,
+      amount: data.amount as any,
+      currency: data.currency,
+      exchangeRate: data.exchangeRate as any,
+      description: data.description,
+      date: data.date,
+      dueDate: data.dueDate,
+      counterparty: data.counterparty,
+      referenceNo: data.referenceNo,
+      status: data.status,
+      isRecurring: data.isRecurring,
+      conceptType: data.conceptType,
     });
-    if (!existing) {
-      return { success: false, error: "Transacción no encontrada" };
+
+    if (!result.success) {
+      return result;
     }
 
-    let categoryId = data.categoryId;
-    let businessId = data.businessId;
-
-    const [householdBizs, householdCats] = await Promise.all([
-      db.query.businesses.findMany({
-        where: and(eq(businesses.householdId, householdId), isNull(businesses.deletedAt)),
-      }),
-      db.query.categories.findMany({
-        where: and(eq(categories.householdId, householdId), isNull(categories.deletedAt)),
-      }),
-    ]);
-
-    if (categoryId && businessId === undefined) {
-      const cat = householdCats.find(c => c.id === categoryId);
-      if (cat) {
-        const matchingBiz = householdBizs.find(
-          b => b.name.toLowerCase().trim() === cat.name.toLowerCase().trim()
-        );
-        if (matchingBiz) {
-          businessId = matchingBiz.id;
-        }
-      }
-    }
-
-    if (businessId && categoryId === undefined) {
-      const biz = householdBizs.find(b => b.id === businessId);
-      if (biz) {
-        const targetType = (data.type || existing.type) === "income" ? "income" : "expense";
-        const matchingCat = householdCats.find(
-          c => c.name.toLowerCase().trim() === biz.name.toLowerCase().trim() && c.type === targetType
-        );
-        if (matchingCat) {
-          categoryId = matchingCat.id;
-        }
-      }
-    }
-
-    const batchStatements: any[] = [];
-
-    // Revert old effects if the transaction was cleared/reconciled
-    const wasActive = existing.status === "cleared" || existing.status === "reconciled";
-    if (wasActive) {
-      const oldEffects = calculateBalanceEffects({
-        type: existing.type,
-        amount: existing.amount,
-        accountId: existing.accountId,
-        toAccountId: existing.toAccountId,
-      });
-      for (const eff of oldEffects) {
-        const revertDelta = eff.delta.startsWith("-") ? eff.delta.substring(1) : `-${eff.delta}`;
-        batchStatements.push(buildBalanceAdjustment(householdId, eff.accountId, revertDelta));
-      }
-    }
-
-    // Apply new effects if the transaction is or remains cleared/reconciled
-    const nextStatus = data.status || existing.status;
-    const willBeActive = nextStatus === "cleared" || nextStatus === "reconciled";
-    if (willBeActive) {
-      const newEffects = calculateBalanceEffects({
-        type: (data.type || existing.type) as any,
-        amount: data.amount !== undefined ? data.amount : existing.amount,
-        accountId: data.accountId || existing.accountId,
-        toAccountId: data.toAccountId !== undefined ? data.toAccountId : existing.toAccountId,
-      });
-      for (const eff of newEffects) {
-        batchStatements.push(buildBalanceAdjustment(householdId, eff.accountId, eff.delta));
-      }
-    }
-
-    batchStatements.push(
-      db
-        .update(transactions)
-        .set({
-          ...data,
-          categoryId: categoryId !== undefined ? categoryId : undefined,
-          businessId: businessId !== undefined ? businessId : undefined,
-          amount: data.amount?.toString(),
-          date: data.date ? new Date(data.date) : undefined,
-          updatedAt: new Date(),
-        })
-        .where(and(eq(transactions.id, id), eq(transactions.householdId, householdId)))
-    );
-
-    batchStatements.push(
-      buildAuditEntry({
-        householdId,
-        memberId: authCtx.member?.id,
-        action: "update",
-        entityType: "transaction",
-        entityId: id,
-        oldValues: { amount: existing.amount, status: existing.status, accountId: existing.accountId },
-        newValues: { amount: data.amount, status: data.status, accountId: data.accountId },
-      })
-    );
-
-    await db.batch(batchStatements as any);
-
-    try {
-      revalidatePath("/dashboard");
-      revalidatePath("/dashboard/transactions");
-      revalidatePath("/dashboard/businesses");
-    } catch (revErr) {
-      console.warn("revalidatePath warning:", revErr);
-    }
-    return { success: true };
+    revalidateFinancePaths();
+    return {
+      success: true,
+      transaction: result.transaction ? serializeTx(result.transaction) : null,
+      warnings: result.warnings,
+    };
   } catch (err: any) {
     console.error("Error in updateTransaction:", err);
-    return { success: false, error: err?.message || "Error al actualizar la transacción" };
+    return {
+      success: false,
+      code: "INTERNAL_ERROR",
+      error: err?.message || "Error al actualizar la transacción",
+    };
   }
 }
 
 export async function deleteTransaction(id: string) {
   try {
-    const authCtx = await getAuthenticatedMember(true);
-    if (authCtx.error || !authCtx.householdId) {
-      return { success: false, error: authCtx.error || "No autorizado" };
+    const ctx = await requireWriter();
+    const result = await reverseTransaction(ctx, id, "Eliminación desde interfaz");
+    if (!result.success) {
+      return result;
     }
-    const { householdId } = authCtx;
-
-    const existing = await db.query.transactions.findFirst({
-      where: and(eq(transactions.id, id), eq(transactions.householdId, householdId)),
-    });
-
-    const batchStatements: any[] = [
-      db
-        .update(transactions)
-        .set({ deletedAt: new Date() })
-        .where(and(eq(transactions.id, id), eq(transactions.householdId, householdId))),
-    ];
-
-    if (existing && (existing.status === "cleared" || existing.status === "reconciled")) {
-      const effects = calculateBalanceEffects({
-        type: existing.type,
-        amount: existing.amount,
-        accountId: existing.accountId,
-        toAccountId: existing.toAccountId,
-      });
-      // Invert delta to revert balance
-      for (const eff of effects) {
-        const revertDelta = eff.delta.startsWith("-") ? eff.delta.substring(1) : `-${eff.delta}`;
-        batchStatements.push(buildBalanceAdjustment(householdId, eff.accountId, revertDelta));
-      }
-    }
-
-    batchStatements.push(
-      buildAuditEntry({
-        householdId,
-        memberId: authCtx.member?.id,
-        action: "delete",
-        entityType: "transaction",
-        entityId: id,
-        oldValues: { description: existing?.description, amount: existing?.amount },
-      })
-    );
-
-    await db.batch(batchStatements as any);
-
-    try {
-      revalidatePath("/dashboard");
-      revalidatePath("/dashboard/transactions");
-      revalidatePath("/dashboard/businesses");
-    } catch (revErr) {
-      console.warn("revalidatePath warning:", revErr);
-    }
+    revalidateFinancePaths();
     return { success: true };
   } catch (err: any) {
     console.error("Error in deleteTransaction:", err);
-    return { success: false, error: err?.message || "Error al eliminar la transacción" };
+    return {
+      success: false,
+      code: "INTERNAL_ERROR",
+      error: err?.message || "Error al eliminar la transacción",
+    };
+  }
+}
+
+export async function unreconcileTransaction(id: string, reason: string = "Reapertura para corrección") {
+  try {
+    const ctx = await requireAdmin();
+    const result = await unreconcileTransactionByAdmin(ctx, id, reason);
+    if (!result.success) {
+      return result;
+    }
+    revalidateFinancePaths();
+    return { success: true };
+  } catch (err: any) {
+    return {
+      success: false,
+      code: "FORBIDDEN",
+      error: err?.message || "Solo los administradores pueden des-reconciliar transacciones.",
+    };
   }
 }
 
 export async function getDashboardKPIs() {
-  const authCtx = await getAuthenticatedMember();
-  if (authCtx.error || !authCtx.householdId) {
+  let householdId: string;
+  try {
+    const ctx = await getTenantContext();
+    householdId = ctx.householdId;
+  } catch {
     return {
       totalBalance: 0,
+      ownCash: 0,
+      cardSurplus: 0,
+      cardDebt: 0,
+      loanDebt: 0,
+      availableCredit: 0,
+      netWorth: 0,
       monthlyIncome: 0,
       monthlyExpenses: 0,
+      debtPayments: 0,
+      cashIn: 0,
+      cashOut: 0,
       pendingIncome: 0,
       pendingCount: 0,
+      pendingExpenses: 0,
+      pendingExpensesCount: 0,
       netCashFlow: 0,
       topCategories: [],
       recentTransactions: [],
     };
   }
-  const { householdId } = authCtx;
 
   const now = new Date();
   const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
   const endOfMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999);
 
-  const [monthlyTxs, pendingResult, balanceResult] = await Promise.all([
-    db.query.transactions.findMany({
+  const [hh, accList, loanList, allTxs] = await Promise.all([
+    db.query.households.findFirst({ where: eq(households.id, householdId) }),
+    db.query.accounts.findMany({
       where: and(
-        eq(transactions.householdId, householdId),
-        isNull(transactions.deletedAt),
-        gte(transactions.date, startOfMonth),
-        lte(transactions.date, endOfMonth)
+        eq(accounts.householdId, householdId),
+        eq(accounts.isActive, true),
+        isNull(accounts.deletedAt)
       ),
+    }),
+    db.query.loans.findMany({
+      where: and(eq(loans.householdId, householdId), isNull(loans.deletedAt)),
+    }),
+    db.query.transactions.findMany({
+      where: and(eq(transactions.householdId, householdId), isNull(transactions.deletedAt)),
       with: { category: true },
       orderBy: (t, { desc }) => [desc(t.date)],
     }),
-    db
-      .select({
-        count: sql<number>`count(*)::int`,
-        total: sql<string>`coalesce(sum(${transactions.amount}), 0)`,
-      })
-      .from(transactions)
-      .where(
-        and(
-          eq(transactions.householdId, householdId),
-          eq(transactions.status, "pending"),
-          eq(transactions.type, "income"),
-          isNull(transactions.deletedAt)
-        )
-      ),
-    db
-      .select({
-        total: sql<string>`coalesce(sum(${accounts.balance}), 0)`,
-      })
-      .from(accounts)
-      .where(
-        and(
-          eq(accounts.householdId, householdId),
-          eq(accounts.isActive, true),
-          isNull(accounts.deletedAt)
-        )
-      ),
   ]);
 
-  const totalBalance = parseFloat(balanceResult[0]?.total || "0");
-  const pendingIncome = parseFloat(pendingResult[0]?.total || "0");
-  const pendingCount = pendingResult[0]?.count || 0;
+  const defaultCurrency = hh?.defaultCurrency || "DOP";
+  const accMap = buildAccountsMap(accList);
+  const position = computeHouseholdPosition(accList, loanList, allTxs, defaultCurrency, now);
 
-  const monthlyIncome = monthlyTxs
-    .filter((t) => t.type === "income" && t.status !== "pending")
-    .reduce((s, t) => s + parseFloat(t.amount || "0"), 0);
-  const monthlyExpenses = monthlyTxs
-    .filter((t) => t.type === "expense" && t.status !== "pending")
-    .reduce((s, t) => s + parseFloat(t.amount || "0"), 0);
+  const monthlyTxs = allTxs.filter((t) => {
+    const d = new Date(t.date);
+    return d >= startOfMonth && d <= endOfMonth;
+  });
+  const period = computePeriodMetrics(monthlyTxs, accMap, defaultCurrency);
 
-  // Top categories by expense
+  // Top categories by realized P&L expense
   const catMap = new Map<string, { name: string; amount: number; color: string }>();
   monthlyTxs
-    .filter((t) => t.type === "expense" && t.category)
+    .filter((t) => t.type === "expense" && t.status !== "pending" && t.category)
     .forEach((t) => {
       const cat = t.category!;
       const existing = catMap.get(cat.id) ?? { name: cat.name, amount: 0, color: cat.color };
       catMap.set(cat.id, { ...existing, amount: existing.amount + parseFloat(t.amount || "0") });
     });
-  const topCategories = [...catMap.values()]
-    .sort((a, b) => b.amount - a.amount)
-    .slice(0, 5);
+  const topCategories = [...catMap.values()].sort((a, b) => b.amount - a.amount).slice(0, 5);
 
   return {
-    totalBalance,
-    monthlyIncome,
-    monthlyExpenses,
-    pendingIncome,
-    pendingCount,
-    netCashFlow: monthlyIncome - monthlyExpenses,
+    totalBalance: centsToNumber(position.primary.ownCashCents),
+    ownCash: centsToNumber(position.primary.ownCashCents),
+    cardSurplus: centsToNumber(position.primary.cardSurplusCents),
+    cardDebt: centsToNumber(position.primary.cardDebtCents),
+    loanDebt: centsToNumber(position.primary.loanDebtCents),
+    availableCredit: centsToNumber(position.primary.availableCreditCents),
+    netWorth: centsToNumber(position.primary.netWorthCents),
+    monthlyIncome: centsToNumber(period.primary.pnlIncomeCents),
+    monthlyExpenses: centsToNumber(period.primary.pnlExpenseCents),
+    debtPayments: centsToNumber(period.primary.debtPaymentsCents),
+    cashIn: centsToNumber(period.primary.cashInCents),
+    cashOut: centsToNumber(period.primary.cashOutCents),
+    pendingIncome: centsToNumber(position.primary.receivablesCents),
+    pendingCount: position.primary.receivablesCount,
+    pendingExpenses: centsToNumber(position.primary.payablesCents),
+    pendingExpensesCount: position.primary.payablesCount,
+    netCashFlow: centsToNumber(period.primary.netCashFlowCents),
     topCategories,
     recentTransactions: monthlyTxs.slice(0, 5),
   };

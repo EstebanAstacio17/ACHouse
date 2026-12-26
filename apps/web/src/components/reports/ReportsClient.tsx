@@ -15,7 +15,11 @@ import { es } from "date-fns/locale";
 import { useToast } from "@/components/ui/ToastContext";
 import { getTransactions } from "@/lib/actions/transactions";
 import { getAccounts } from "@/lib/actions/entities";
+import { getLoans } from "@/lib/actions/businesses-projects-loans";
 import { formatMoney } from "@/lib/geo";
+import { buildAccountsMap, computeHouseholdPosition, computePeriodMetrics } from "@/lib/finance/metrics";
+import { classifyTransaction } from "@/lib/finance/classify";
+import { centsToNumber } from "@/lib/finance/money";
 
 const PAST_RECONCILIATIONS: Array<{ id: string; accountName: string; date: Date; expected: number; actual: number; diff: number; status: string }> = [];
 
@@ -25,6 +29,7 @@ export function ReportsClient() {
   const [timeframe, setTimeframe] = useState<"month" | "quarter" | "year">("month");
   const [transactions, setTransactions] = useState<any[]>([]);
   const [accounts, setAccounts] = useState<any[]>([]);
+  const [loans, setLoans] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
 
   // Reconciliation State
@@ -39,12 +44,14 @@ export function ReportsClient() {
     async function loadData() {
       try {
         setLoading(true);
-        const [txs, accs] = await Promise.all([
+        const [txs, accs, lns] = await Promise.all([
           getTransactions({ perPage: 0 }),
           getAccounts(),
+          getLoans().catch(() => []),
         ]);
         setTransactions(txs);
         setAccounts(accs);
+        setLoans(lns || []);
         if (accs.length > 0) {
           setSelectedAccId(accs[0].id);
         }
@@ -81,25 +88,35 @@ export function ReportsClient() {
     return formatMoney(n, curr);
   };
 
-  const totalIncome = useMemo(() => {
-    return transactions.filter(t => t.type === "income").reduce((s, t) => s + parseFloat(t.amount || "0"), 0);
-  }, [transactions]);
+  const accountsMap = useMemo(() => buildAccountsMap(accounts), [accounts]);
+  const position = useMemo(
+    () => computeHouseholdPosition(accounts, loans, transactions, reportCurrency),
+    [accounts, loans, transactions, reportCurrency]
+  );
+  const periodMetrics = useMemo(
+    () => computePeriodMetrics(transactions, accountsMap, reportCurrency),
+    [transactions, accountsMap, reportCurrency]
+  );
 
-  const totalExpense = useMemo(() => {
-    return transactions.filter(t => t.type === "expense").reduce((s, t) => s + parseFloat(t.amount || "0"), 0);
-  }, [transactions]);
-
+  const totalIncome = centsToNumber(periodMetrics.primary.pnlIncomeCents);
+  const totalExpense = centsToNumber(periodMetrics.primary.pnlExpenseCents);
+  const debtPayments = centsToNumber(periodMetrics.primary.debtPaymentsCents);
+  const cashIn = centsToNumber(periodMetrics.primary.cashInCents);
+  const cashOut = centsToNumber(periodMetrics.primary.cashOutCents);
+  const netCashFlow = centsToNumber(periodMetrics.primary.netCashFlowCents);
   const netFlow = totalIncome - totalExpense;
   const savingsRate = totalIncome > 0 ? ((netFlow / totalIncome) * 100) : 0;
 
   const categoryBreakdown = useMemo(() => {
-    const expenses = transactions.filter(t => t.type === "expense");
     const catMap = new Map<string, { amount: number; color: string }>();
 
-    expenses.forEach(t => {
-      const name = t.category?.name || "Otros Gastos";
+    transactions.forEach(t => {
+      if (t.status === "pending") return;
+      const cls = classifyTransaction(t, accountsMap);
+      if (cls.pnlExpenseCents <= 0) return;
+      const name = t.category?.name || (cls.nature === "debt_payment" ? "Intereses Préstamo" : "Otros Gastos");
       const color = t.category?.color || "#64748b";
-      const amt = parseFloat(t.amount || "0");
+      const amt = centsToNumber(cls.pnlExpenseCents);
       const existing = catMap.get(name) || { amount: 0, color };
       catMap.set(name, { amount: existing.amount + amt, color });
     });
@@ -112,30 +129,32 @@ export function ReportsClient() {
       percentage: total > 0 ? Math.round((info.amount / total) * 100) : 0,
       color: info.color,
     })).sort((a, b) => b.amount - a.amount);
-  }, [transactions]);
+  }, [transactions, accountsMap]);
 
   const monthlySeries = useMemo(() => {
-    const monthMap = new Map<string, { ingresos: number; egresos: number }>();
+    const monthMap = new Map<string, { ingresos: number; egresos: number; flujoCaja: number }>();
 
     transactions.forEach(t => {
+      if (t.status === "pending") return;
       const monthKey = format(new Date(t.date), "MMM yyyy", { locale: es });
-      const current = monthMap.get(monthKey) || { ingresos: 0, egresos: 0 };
-      const amt = parseFloat(t.amount || "0");
-      if (t.type === "income") current.ingresos += amt;
-      if (t.type === "expense") current.egresos += amt;
+      const current = monthMap.get(monthKey) || { ingresos: 0, egresos: 0, flujoCaja: 0 };
+      const cls = classifyTransaction(t, accountsMap);
+      current.ingresos += centsToNumber(cls.pnlIncomeCents);
+      current.egresos += centsToNumber(cls.pnlExpenseCents);
+      current.flujoCaja += centsToNumber(cls.cashInCents - cls.cashOutCents);
       monthMap.set(monthKey, current);
     });
 
-    let runningPatrimonio = accounts.reduce((s, a) => s + parseFloat(a.balance ?? "0"), 0);
+    const currentNetWorth = centsToNumber(position.primary.netWorthCents);
 
     return Array.from(monthMap.entries()).map(([month, data]) => ({
       month,
       ingresos: data.ingresos,
       egresos: data.egresos,
-      flujo: data.ingresos - data.egresos,
-      patrimonio: runningPatrimonio,
+      flujo: data.flujoCaja,
+      patrimonio: currentNetWorth,
     }));
-  }, [transactions, accounts]);
+  }, [transactions, accountsMap, position]);
 
   // Export to Excel
   const exportExcel = async () => {
@@ -254,24 +273,30 @@ export function ReportsClient() {
       {tab === "reports" && (
         <div style={{ display: "flex", flexDirection: "column", gap: "1.5rem" }}>
           {/* Summary KPIs */}
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: "1rem" }}>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: "1rem" }}>
             <div className="card" style={{ padding: "1.25rem" }}>
-              <p style={{ fontSize: "0.8125rem", color: "var(--text-secondary)", marginBottom: "0.25rem" }}>Ingresos Totales</p>
-              <p style={{ fontSize: "1.5rem", fontWeight: 800, color: "var(--color-income)" }}>{fmt(totalIncome)}</p>
+              <p style={{ fontSize: "0.8125rem", color: "var(--text-secondary)", marginBottom: "0.25rem" }}>Ingresos (P&L)</p>
+              <p style={{ fontSize: "1.4rem", fontWeight: 800, color: "var(--color-income)" }}>{fmt(totalIncome)}</p>
+              <p style={{ fontSize: "0.7rem", color: "var(--text-tertiary)", marginTop: 4 }}>Entradas caja: {fmt(cashIn)}</p>
             </div>
             <div className="card" style={{ padding: "1.25rem" }}>
-              <p style={{ fontSize: "0.8125rem", color: "var(--text-secondary)", marginBottom: "0.25rem" }}>Gastos Totales</p>
-              <p style={{ fontSize: "1.5rem", fontWeight: 800, color: "var(--color-expense)" }}>{fmt(totalExpense)}</p>
+              <p style={{ fontSize: "0.8125rem", color: "var(--text-secondary)", marginBottom: "0.25rem" }}>Gastos (P&L)</p>
+              <p style={{ fontSize: "1.4rem", fontWeight: 800, color: "var(--color-expense)" }}>{fmt(totalExpense)}</p>
+              <p style={{ fontSize: "0.7rem", color: "var(--text-tertiary)", marginTop: 4 }}>Pagos deuda: {fmt(debtPayments)}</p>
             </div>
             <div className="card" style={{ padding: "1.25rem" }}>
-              <p style={{ fontSize: "0.8125rem", color: "var(--text-secondary)", marginBottom: "0.25rem" }}>Flujo Neto</p>
-              <p style={{ fontSize: "1.5rem", fontWeight: 800, color: netFlow >= 0 ? "var(--color-income)" : "var(--color-expense)" }}>
-                {netFlow >= 0 ? "+" : "-"}{fmt(Math.abs(netFlow))}
+              <p style={{ fontSize: "0.8125rem", color: "var(--text-secondary)", marginBottom: "0.25rem" }}>Flujo Neto de Caja</p>
+              <p style={{ fontSize: "1.4rem", fontWeight: 800, color: netCashFlow >= 0 ? "var(--color-income)" : "var(--color-expense)" }}>
+                {netCashFlow >= 0 ? "+" : "-"}{fmt(Math.abs(netCashFlow))}
               </p>
+              <p style={{ fontSize: "0.7rem", color: "var(--text-tertiary)", marginTop: 4 }}>Salidas caja: {fmt(cashOut)}</p>
             </div>
             <div className="card" style={{ padding: "1.25rem" }}>
-              <p style={{ fontSize: "0.8125rem", color: "var(--text-secondary)", marginBottom: "0.25rem" }}>Tasa de Ahorro</p>
-              <p style={{ fontSize: "1.5rem", fontWeight: 800, color: "var(--accent)" }}>{savingsRate.toFixed(1)}%</p>
+              <p style={{ fontSize: "0.8125rem", color: "var(--text-secondary)", marginBottom: "0.25rem" }}>Patrimonio Neto</p>
+              <p style={{ fontSize: "1.4rem", fontWeight: 800, color: "var(--accent)" }}>
+                {fmt(centsToNumber(position.primary.netWorthCents))}
+              </p>
+              <p style={{ fontSize: "0.7rem", color: "var(--text-tertiary)", marginTop: 4 }}>Ahorro: {savingsRate.toFixed(1)}% · Deuda: {fmt(centsToNumber(position.primary.totalDebtCents))}</p>
             </div>
           </div>
 

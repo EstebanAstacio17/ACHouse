@@ -10,8 +10,16 @@ import { MonthlyCashflowChart } from "@/components/charts/MonthlyCashflowChart";
 import { CategoryDonutChart }  from "@/components/charts/CategoryDonutChart";
 import { getAccounts } from "@/lib/actions/entities";
 import { getTransactions } from "@/lib/actions/transactions";
+import { getLoans } from "@/lib/actions/businesses-projects-loans";
 import { getActiveHousehold } from "@/lib/household";
 import { formatMoney } from "@/lib/geo";
+import {
+  buildAccountsMap,
+  computeHouseholdPosition,
+  computePeriodMetrics,
+} from "@/lib/finance/metrics";
+import { classifyTransaction } from "@/lib/finance/classify";
+import { centsToNumber } from "@/lib/finance/money";
 
 export const metadata: Metadata = {
   title: "Dashboard",
@@ -70,78 +78,83 @@ export default async function DashboardPage({
 
   let accountsList: any[] = [];
   let txList: any[] = [];
+  let loansList: any[] = [];
   let household: any = null;
 
   try {
-    const [accs, txs, h] = await Promise.all([
+    const [accs, txs, lns, h] = await Promise.all([
       getAccounts(),
-      getTransactions({ perPage: 0 }), // Cargar todas para que ninguna deuda/cobro quede truncada
+      getTransactions({ perPage: 0 }),
+      getLoans().catch(() => []),
       getActiveHousehold(),
     ]);
     accountsList = accs || [];
     txList = txs || [];
+    loansList = lns || [];
     household = h;
   } catch {
     // If not onboarded yet
   }
 
   const defaultCurrency = household?.defaultCurrency || "DOP";
+  const accMap = buildAccountsMap(accountsList);
+  const position = computeHouseholdPosition(accountsList, loansList, txList, defaultCurrency, now);
 
-  const totalBalance = accountsList.reduce((sum, a) => sum + parseFloat(a.balance || "0"), 0);
+  // Dinero propio disponible (cuentas activo; límite de tarjeta cuenta como 0)
+  const totalBalance = centsToNumber(position.primary.ownCashCents);
+  const cardDebt = centsToNumber(position.primary.cardDebtCents);
+  const cardSurplus = centsToNumber(position.primary.cardSurplusCents);
+  const loanDebt = centsToNumber(position.primary.loanDebtCents);
+  const totalDebt = centsToNumber(position.primary.totalDebtCents);
+  const availableCredit = centsToNumber(position.primary.availableCreditCents);
+  const pendingIncomeTotal = centsToNumber(position.primary.receivablesCents);
+  const pendingIncomeCount = position.primary.receivablesCount;
+  const pendingPayablesTotal = centsToNumber(position.primary.payablesCents);
+  const pendingPayablesCount = position.primary.payablesCount;
+  const netWorth = centsToNumber(position.primary.netWorthCents);
 
-  // Transacciones del mes seleccionado (del mes en curso por defecto)
+  // Transacciones del mes seleccionado
   const thisMonthTxs = txList.filter(t => {
     const d = new Date(t.date);
     return d.getMonth() === selectedMonth && d.getFullYear() === selectedYear;
   });
 
-  const monthIncome = thisMonthTxs
-    .filter(t => t.type === "income" && t.status !== "pending")
-    .reduce((sum, t) => sum + parseFloat(t.amount || "0"), 0);
+  const monthMetrics = computePeriodMetrics(thisMonthTxs, accMap, defaultCurrency);
+  const monthIncome = centsToNumber(monthMetrics.primary.pnlIncomeCents);
+  const monthExpense = centsToNumber(monthMetrics.primary.pnlExpenseCents);
+  const monthDebtPayments = centsToNumber(monthMetrics.primary.debtPaymentsCents);
+  const netFlow = centsToNumber(monthMetrics.primary.netCashFlowCents);
 
-  const monthExpense = thisMonthTxs
-    .filter(t => t.type === "expense" && t.status !== "pending")
-    .reduce((sum, t) => sum + parseFloat(t.amount || "0"), 0);
-
-  // Cuentas por cobrar / Deudas pendientes de clientes y negocios:
-  // "y lo de la deuda a menos que se registre como cobrado debe de mantenerse pendiente"
-  // Acumula todas las deudas pendientes sin importar su fecha original hasta que sean cobradas.
-  const allPendingIncomeTxs = txList.filter(t => t.type === "income" && t.status === "pending");
-  const pendingIncomeTotal = allPendingIncomeTxs.reduce((sum, t) => sum + parseFloat(t.amount || "0"), 0);
-  const pendingIncomeCount = allPendingIncomeTxs.length;
-
-  const netFlow = monthIncome - monthExpense;
-
-  // Compute 6 months of historical cashflow
+  // Compute 6 months of historical cashflow usando clasificador único
   const monthlyCashflowData = Array.from({ length: 6 }).map((_, idx) => {
     const d = new Date(selectedYear, selectedMonth - (5 - idx), 1);
     const m = d.getMonth();
     const y = d.getFullYear();
     const label = `${MONTH_SHORT[m]} ${y.toString().slice(-2)}`;
 
-    const mIncome = txList
-      .filter(t => t.type === "income" && t.status !== "pending" && new Date(t.date).getMonth() === m && new Date(t.date).getFullYear() === y)
-      .reduce((sum, t) => sum + parseFloat(t.amount || "0"), 0);
-
-    const mExpense = txList
-      .filter(t => t.type === "expense" && t.status !== "pending" && new Date(t.date).getMonth() === m && new Date(t.date).getFullYear() === y)
-      .reduce((sum, t) => sum + parseFloat(t.amount || "0"), 0);
+    const slice = txList.filter(t => {
+      const td = new Date(t.date);
+      return td.getMonth() === m && td.getFullYear() === y;
+    });
+    const met = computePeriodMetrics(slice, accMap, defaultCurrency);
 
     return {
       month: label,
-      ingresos: mIncome,
-      egresos: mExpense,
-      flujo: mIncome - mExpense,
+      ingresos: centsToNumber(met.primary.pnlIncomeCents),
+      egresos: centsToNumber(met.primary.pnlExpenseCents),
+      flujo: centsToNumber(met.primary.netCashFlowCents),
     };
   });
 
-  // Compute category expense breakdown
+  // Compute category expense breakdown (P&L real, sin pagos de tarjeta duplicados)
   const categoryTotals: Record<string, number> = {};
   thisMonthTxs
-    .filter(t => t.type === "expense")
+    .filter(t => t.status !== "pending")
     .forEach(t => {
-      const catName = t.category?.name || "Otros";
-      categoryTotals[catName] = (categoryTotals[catName] || 0) + parseFloat(t.amount || "0");
+      const cls = classifyTransaction(t, accMap);
+      if (cls.pnlExpenseCents <= 0) return;
+      const catName = t.category?.name || (cls.nature === "debt_payment" ? "Intereses Préstamo" : "Otros");
+      categoryTotals[catName] = (categoryTotals[catName] || 0) + centsToNumber(cls.pnlExpenseCents);
     });
 
   const categoryExpenseData = Object.entries(categoryTotals)
@@ -193,40 +206,40 @@ export default async function DashboardPage({
 
   const kpis = [
     {
-      label: "Balance en Cuentas",
+      label: "Dinero Disponible (Propio)",
       value: fmtCurrency(totalBalance),
-      change: accountsList.length > 0 ? `${accountsList.length} cuentas` : "Sin cuentas",
+      change: totalDebt > 0 ? `Deuda: ${fmtCurrency(totalDebt)}` : (cardSurplus > 0 ? `A favor TC: ${fmtCurrency(cardSurplus)}` : "Sin deudas"),
       positive: totalBalance >= 0,
       icon: Wallet,
       color: "var(--accent)",
       bg: "var(--accent-subtle)",
       border: "var(--accent-glow)",
-      sub: "Saldo actual acumulado",
+      sub: availableCredit > 0 ? `Patrimonio: ${fmtCurrency(netWorth)} · Disp. banco: ${fmtCurrency(availableCredit)}` : `Patrimonio neto: ${fmtCurrency(netWorth)}`,
     },
     {
       label: isCurrentMonth ? "Ingresos del Mes" : `Ingresos (${MONTH_SHORT[selectedMonth]})`,
       value: fmtCurrency(monthIncome),
-      change: `${thisMonthTxs.filter(t => t.type === "income" && t.status !== "pending").length} ingresos`,
+      change: `${monthMetrics.primary.incomeCount} ingresos`,
       positive: true,
       icon: TrendingUp,
       color: "var(--color-income)",
       bg: "var(--color-income-dim)",
       border: "var(--color-income-dim)",
-      sub: isCurrentMonth ? "Mes en curso" : `${MONTH_SHORT[selectedMonth]} ${selectedYear}`,
+      sub: pendingIncomeCount > 0 ? `Por cobrar: ${fmtCurrency(pendingIncomeTotal)} (${pendingIncomeCount})` : (isCurrentMonth ? "Mes en curso" : `${MONTH_SHORT[selectedMonth]} ${selectedYear}`),
     },
     {
-      label: isCurrentMonth ? "Gastos del Mes" : `Gastos (${MONTH_SHORT[selectedMonth]})`,
+      label: isCurrentMonth ? "Gastos del Mes (P&L)" : `Gastos (${MONTH_SHORT[selectedMonth]})`,
       value: fmtCurrency(monthExpense),
-      change: `${thisMonthTxs.filter(t => t.type === "expense" && t.status !== "pending").length} gastos`,
+      change: monthDebtPayments > 0 ? `Pagos deuda: ${fmtCurrency(monthDebtPayments)}` : `${monthMetrics.primary.expenseCount} gastos`,
       positive: false,
       icon: TrendingDown,
       color: "var(--color-expense)",
       bg: "var(--color-expense-dim)",
       border: "var(--color-expense-dim)",
-      sub: isCurrentMonth ? "Mes en curso" : `${MONTH_SHORT[selectedMonth]} ${selectedYear}`,
+      sub: pendingPayablesCount > 0 ? `Por pagar: ${fmtCurrency(pendingPayablesTotal)} (${pendingPayablesCount})` : "Sin duplicar pagos de tarjeta",
     },
     {
-      label: isCurrentMonth ? "Flujo Neto" : `Flujo Neto (${MONTH_SHORT[selectedMonth]})`,
+      label: isCurrentMonth ? "Flujo Neto de Caja" : `Flujo Caja (${MONTH_SHORT[selectedMonth]})`,
       value: fmtCurrency(netFlow),
       change: netFlow >= 0 ? "Superávit" : "Déficit",
       positive: netFlow >= 0,
@@ -234,7 +247,7 @@ export default async function DashboardPage({
       color: netFlow >= 0 ? "var(--color-income)" : "var(--color-warning)",
       bg: netFlow >= 0 ? "var(--color-income-dim)" : "var(--color-warning-dim)",
       border: netFlow >= 0 ? "var(--color-income-dim)" : "var(--color-warning-dim)",
-      sub: "Ingresos − Gastos",
+      sub: "Entradas − Salidas de efectivo",
     },
   ];
 
