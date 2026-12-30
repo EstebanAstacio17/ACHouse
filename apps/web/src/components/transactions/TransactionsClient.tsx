@@ -1576,9 +1576,12 @@ export function TransactionsClient({
         }
       }
     }
+    const totalEgresosCents = expenseCents + loanPayCents;
     return {
       income: incomeCents / 100,
       expense: expenseCents / 100,
+      totalEgresos: totalEgresosCents / 100,
+      diferencia: (incomeCents - totalEgresosCents) / 100,
       assetExpense: assetExpenseCents / 100,
       creditExpense: creditExpenseCents / 100,
       pending: pendingCents / 100,
@@ -1917,45 +1920,35 @@ export function TransactionsClient({
           </div>
         </div>
 
-        {/* Summary Cards */}
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))", gap: "1rem" }}>
+        {/* Summary Cards — 5 cuadros simples: Total Ingresos, Total Egresos, Diferencia, Pendiente por Cobrar, Pendiente por Pagar */}
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))", gap: "0.875rem" }}>
           {[
             {
-              label: dateFilterMode === "month" ? (isCurrentMonth ? "Ingresos del Mes" : `Ingresos (${MONTH_SHORT[selectedMonth]})`) : "Ingresos (P&L)",
+              label: "Total Ingresos",
               value: fmt(totals.income, householdCurrency),
               color: "var(--color-income)",
               bg: "var(--color-income-dim)",
               icon: ArrowUpCircle,
-              sub: dateFilterMode === "month" ? (isCurrentMonth ? "Mes en curso" : `${MONTH_FULL[selectedMonth]} ${selectedYear}`) : "Efectivo y depositado",
+              sub: dateFilterMode === "month" ? (isCurrentMonth ? "Mes en curso" : `${MONTH_FULL[selectedMonth]} ${selectedYear}`) : dateFilterMode === "today" ? "Hoy" : "Todo el historial",
             },
             {
-              label: dateFilterMode === "month" ? (isCurrentMonth ? "Gastos del Mes (P&L)" : `Gastos (${MONTH_SHORT[selectedMonth]})`) : "Gastos (P&L)",
-              value: fmt(totals.expense, householdCurrency),
+              label: "Total Egresos",
+              value: fmt(totals.totalEgresos, householdCurrency),
               color: "var(--color-expense)",
               bg: "var(--color-expense-dim)",
               icon: ArrowDownCircle,
-              sub: totals.creditExpense > 0
-                ? `Efectivo/Banco: ${fmt(totals.assetExpense, householdCurrency)} · Tarjeta: ${fmt(totals.creditExpense, householdCurrency)}`
-                : "Consumos reales (sin duplicar pagos TC)",
+              sub: dateFilterMode === "month" ? (isCurrentMonth ? "Mes en curso" : `${MONTH_FULL[selectedMonth]} ${selectedYear}`) : dateFilterMode === "today" ? "Hoy" : "Todo el historial",
             },
             {
-              label: dateFilterMode === "month" ? "Pagos de Deuda" : "Pagos de Deuda (Total)",
-              value: fmt(totals.debtPayments, householdCurrency),
-              color: "var(--color-warning)",
-              bg: "var(--color-warning-dim)",
-              icon: Banknote,
-              sub: `Préstamos: ${fmt(totals.loanPayments, householdCurrency)} · Tarjetas: ${fmt(totals.cardPayments, householdCurrency)}`,
-            },
-            {
-              label: dateFilterMode === "month" ? "Flujo Neto de Caja" : "Flujo Neto de Caja",
-              value: (totals.netCashFlow >= 0 ? "+" : "-") + fmt(Math.abs(totals.netCashFlow), householdCurrency),
-              color: totals.netCashFlow >= 0 ? "var(--color-income)" : "var(--color-expense)",
-              bg: totals.netCashFlow >= 0 ? "var(--color-income-dim)" : "var(--color-expense-dim)",
+              label: "Diferencia",
+              value: (totals.diferencia >= 0 ? "+" : "-") + fmt(Math.abs(totals.diferencia), householdCurrency),
+              color: totals.diferencia >= 0 ? "var(--color-income)" : "var(--color-expense)",
+              bg: totals.diferencia >= 0 ? "var(--color-income-dim)" : "var(--color-expense-dim)",
               icon: ArrowLeftRight,
-              sub: `Salidas de caja: ${fmt(totals.cashOut, householdCurrency)} (Gastos + Deuda)`,
+              sub: "Ingresos − Egresos",
             },
             {
-              label: "Por Cobrar",
+              label: "Pendiente por Cobrar",
               value: fmt(pendingStats.total, householdCurrency),
               color: "var(--color-warning)",
               bg: "var(--color-warning-dim)",
@@ -1965,12 +1958,12 @@ export function TransactionsClient({
               badgeActive: filterStatus === "pending" && filterType === "income",
             },
             {
-              label: "Por Pagar",
+              label: "Pendiente por Pagar",
               value: fmt(payableStats.total, householdCurrency),
               color: "var(--color-expense)",
               bg: "var(--color-expense-dim)",
               icon: AlertCircle,
-              sub: `${payableStats.count} obligación${payableStats.count === 1 ? "" : "es"} pendiente${payableStats.count === 1 ? "" : "s"}`,
+              sub: `${payableStats.count} pago${payableStats.count === 1 ? "" : "s"} pendiente${payableStats.count === 1 ? "" : "s"}`,
               badgeAction: () => { setFilterStatus(filterStatus === "pending" && filterType === "expense" ? "all" : "pending"); setFilterType(filterStatus === "pending" && filterType === "expense" ? "all" : "expense"); setPage(1); },
               badgeActive: filterStatus === "pending" && filterType === "expense",
             },
