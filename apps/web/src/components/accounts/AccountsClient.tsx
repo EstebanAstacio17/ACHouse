@@ -5,7 +5,7 @@ import Link from "next/link";
 import {
   Plus, CreditCard, Wallet, PiggyBank, Banknote, Pencil, Trash2, X, Check,
   TrendingUp, TrendingDown, AlertCircle, ShieldCheck, User, Building2,
-  CheckCircle2, ArrowLeftRight, RefreshCw, ListFilter
+  CheckCircle2, RefreshCw, ListFilter
 } from "lucide-react";
 import { useToast } from "@/components/ui/ToastContext";
 import {
@@ -458,7 +458,7 @@ function PayCardFromAccountsModal({
 
             {insufficient && selectedFrom && numAmount > 0 && (
               <div style={{ padding: "0.65rem 0.75rem", borderRadius: "var(--radius-sm)", background: "var(--color-expense-dim)", border: "1px solid var(--color-expense)", fontSize: "0.76rem", color: "var(--color-expense)" }}>
-                <strong>Balance insuficiente:</strong> "{selectedFrom.name}" tiene {formatMoney(fromBalance, selectedFrom.currency)} y necesitas {formatMoney(numAmount, card.currency)}.
+                <strong>Balance insuficiente:</strong> &ldquo;{selectedFrom.name}&rdquo; tiene {formatMoney(fromBalance, selectedFrom.currency)} y necesitas {formatMoney(numAmount, card.currency)}.
               </div>
             )}
           </div>
