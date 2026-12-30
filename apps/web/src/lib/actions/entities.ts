@@ -2,7 +2,7 @@
 
 import { auth, currentUser, clerkClient } from "@clerk/nextjs/server";
 import { db } from "@achouse/db";
-import { categories, accounts, householdMembers, householdInvitations, businesses, memberIncomeSources, transactions, reconciliationEntries } from "@achouse/db/schema";
+import { categories, accounts, householdMembers, householdInvitations, businesses, memberIncomeSources, transactions, reconciliationEntries, auditLog } from "@achouse/db/schema";
 import { eq, and, isNull, desc } from "drizzle-orm";
 import { createId } from "@paralleldrive/cuid2";
 import { revalidatePath } from "next/cache";
@@ -214,6 +214,222 @@ export async function getAccounts() {
     },
     orderBy: (a, { asc }) => [asc(a.type), asc(a.name)],
   });
+}
+
+export interface AccountAuditRow {
+  accountId: string;
+  accountName: string;
+  accountType: string;
+  currency: string;
+  storedBalance: number;
+  computedBalance: number;
+  difference: number;
+  txCount: number;
+  isReconciled: boolean;
+  availMismatch: boolean;
+}
+
+/**
+ * Calcula en vivo el cuadre contable (saldo guardado vs suma histórica de transacciones)
+ * para cada cuenta activa del hogar, sin modificar datos.
+ */
+export async function getAccountsAuditSummary(): Promise<AccountAuditRow[]> {
+  const { householdId } = await getAuthContext();
+  const [accList, txList] = await Promise.all([
+    db.query.accounts.findMany({
+      where: and(eq(accounts.householdId, householdId), eq(accounts.isActive, true), isNull(accounts.deletedAt)),
+      orderBy: (a, { asc }) => [asc(a.type), asc(a.name)],
+    }),
+    db.query.transactions.findMany({
+      where: and(eq(transactions.householdId, householdId), isNull(transactions.deletedAt)),
+      columns: {
+        id: true,
+        accountId: true,
+        toAccountId: true,
+        type: true,
+        amount: true,
+        status: true,
+        conceptType: true,
+      },
+    }),
+  ]);
+
+  const computedMap = new Map<string, { cents: number; count: number }>();
+  for (const acc of accList) {
+    computedMap.set(acc.id, { cents: 0, count: 0 });
+  }
+
+  for (const tx of txList) {
+    if (tx.status === "pending") continue;
+    // Liquidaciones intercompañía lógicas (sin transferencia entre dos cuentas) no mueven saldo bancario
+    if (tx.conceptType === "intercompany" && (tx.type !== "transfer" || !tx.toAccountId)) continue;
+    const amtCents = Math.abs(toCents(tx.amount));
+
+    const fromEntry = computedMap.get(tx.accountId);
+    if (fromEntry) {
+      if (tx.type === "income") {
+        fromEntry.cents += amtCents;
+        fromEntry.count += 1;
+      } else if (tx.type === "expense" || tx.type === "transfer") {
+        fromEntry.cents -= amtCents;
+        fromEntry.count += 1;
+      }
+    }
+
+    if (tx.type === "transfer" && tx.toAccountId) {
+      const toEntry = computedMap.get(tx.toAccountId);
+      if (toEntry) {
+        toEntry.cents += amtCents;
+        toEntry.count += 1;
+      }
+    }
+  }
+
+  return accList.map((acc) => {
+    const storedCents = toCents(acc.balance);
+    const entry = computedMap.get(acc.id) || { cents: 0, count: 0 };
+    const diffCents = storedCents - entry.cents;
+    const isCredit = isCreditAccountType(acc.type);
+    const limitCents = Math.max(0, toCents(acc.creditLimit));
+    const expectedAvailCents = isCredit ? limitCents + storedCents : null;
+    const storedAvailCents = isCredit ? toCents(acc.availableCredit) : null;
+    const availMismatch = Boolean(
+      isCredit && expectedAvailCents !== null && storedAvailCents !== null && expectedAvailCents !== storedAvailCents
+    );
+
+    return {
+      accountId: acc.id,
+      accountName: acc.name,
+      accountType: acc.type,
+      currency: acc.currency || "DOP",
+      storedBalance: centsToNumber(storedCents),
+      computedBalance: centsToNumber(entry.cents),
+      difference: centsToNumber(diffCents),
+      txCount: entry.count,
+      isReconciled: diffCents === 0 && !availMismatch,
+      availMismatch,
+    };
+  });
+}
+
+export async function getReconciliationHistory() {
+  const { householdId } = await getAuthContext();
+  return db.query.reconciliationEntries.findMany({
+    where: eq(reconciliationEntries.householdId, householdId),
+    with: {
+      account: {
+        columns: { id: true, name: true, type: true, currency: true },
+      },
+    },
+    orderBy: [desc(reconciliationEntries.reconciledAt)],
+    limit: 50,
+  });
+}
+
+/**
+ * Registra una conciliación bancaria real en PostgreSQL (reconciliation_entries + audit_log).
+ * Si `applyAdjustment` es true y existe diferencia entre el extracto y el sistema,
+ * genera automáticamente una transacción `balance_adjustment` auditada para preservar
+ * la invariante contable balance === suma(transacciones).
+ */
+export async function submitBankReconciliation(data: {
+  accountId: string;
+  statementBalance: number | string;
+  date: string;
+  notes?: string;
+  applyAdjustment?: boolean;
+}) {
+  const ctx = await requireWriter();
+  const acc = await db.query.accounts.findFirst({
+    where: and(
+      eq(accounts.id, data.accountId),
+      eq(accounts.householdId, ctx.householdId),
+      isNull(accounts.deletedAt)
+    ),
+  });
+
+  if (!acc) {
+    return { success: false, error: "Cuenta no encontrada en este hogar." };
+  }
+
+  const expectedCents = toCents(acc.balance);
+  const actualCents = toCents(data.statementBalance);
+  const diffCents = actualCents - expectedCents;
+  const isCredit = isCreditAccountType(acc.type);
+
+  if (data.applyAdjustment && diffCents !== 0) {
+    if (!isCredit && actualCents < 0) {
+      return {
+        success: false,
+        error: "Una cuenta de efectivo, corriente o ahorros no puede conciliarse con balance negativo.",
+      };
+    }
+    if (isCredit) {
+      const limitCents = Math.max(0, toCents(acc.creditLimit));
+      if (limitCents + actualCents < 0) {
+        return {
+          success: false,
+          error: `La deuda de la tarjeta supera el límite de crédito configurado (${fromCents(limitCents)}).`,
+        };
+      }
+    }
+
+    const adjRes = await postTransaction(ctx, {
+      accountId: acc.id,
+      businessId: acc.businessId,
+      type: diffCents > 0 ? "income" : "expense",
+      amount: fromCents(Math.abs(diffCents)),
+      currency: acc.currency,
+      description: `Ajuste por conciliación bancaria (${acc.name})${data.notes?.trim() ? `: ${data.notes.trim()}` : ""}`,
+      date: data.date ? new Date(`${data.date}T12:00:00`) : new Date(),
+      status: "cleared",
+      conceptType: "balance_adjustment",
+      skipFundsCheck: true,
+    });
+    if (!adjRes.success) {
+      return adjRes;
+    }
+  }
+
+  const reconId = createId();
+  const [entry] = await db
+    .insert(reconciliationEntries)
+    .values({
+      id: reconId,
+      householdId: ctx.householdId,
+      accountId: acc.id,
+      date: data.date ? new Date(`${data.date}T12:00:00`) : new Date(),
+      expectedBalance: fromCents(expectedCents),
+      actualBalance: fromCents(actualCents),
+      difference: fromCents(diffCents),
+      notes: data.notes?.trim() || (diffCents === 0 ? "Saldo cuadrado con extracto bancario" : data.applyAdjustment ? "Ajuste contable aplicado por conciliación" : "Diferencia documentada sin ajuste"),
+      reconciledBy: ctx.userId,
+    })
+    .returning();
+
+  await db.insert(auditLog).values({
+    id: createId(),
+    householdId: ctx.householdId,
+    memberId: ctx.member?.id ?? null,
+    action: "reconcile",
+    entityType: "reconciliation",
+    entityId: reconId,
+    oldValues: { accountId: acc.id, expectedBalance: fromCents(expectedCents) },
+    newValues: {
+      accountId: acc.id,
+      actualBalance: fromCents(actualCents),
+      difference: fromCents(diffCents),
+      appliedAdjustment: Boolean(data.applyAdjustment && diffCents !== 0),
+    },
+  });
+
+  revalidatePath("/dashboard/reports");
+  revalidatePath("/dashboard/accounts");
+  revalidatePath("/dashboard/transactions");
+  revalidatePath("/dashboard/loans");
+  revalidatePath("/dashboard");
+
+  return { success: true, entry };
 }
 
 export async function createAccount(data: z.infer<typeof accountSchema>) {
@@ -444,6 +660,7 @@ export async function reconcileAllAccountBalances(options?: { applyFix?: boolean
 
     for (const tx of txList) {
       if (tx.status === "pending") continue;
+      if (tx.conceptType === "intercompany" && (tx.type !== "transfer" || !tx.toAccountId)) continue;
       const amtCents = Math.abs(toCents(tx.amount));
 
       if (tx.accountId === acc.id) {

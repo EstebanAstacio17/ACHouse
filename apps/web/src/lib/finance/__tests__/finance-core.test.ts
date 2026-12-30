@@ -329,4 +329,123 @@ describe("Escenario de referencia completo + P1 + Préstamos + Negocios", () => 
     expect(res2.byBusinessId.copias.availableFundCents).toBe(450000);
     expect(res2.byBusinessId.bizB.availableFundCents).toBe(-100000);
   });
+
+  it("Coherencia integral: tarjeta paga en 0, deuda en negativo, pagos de deuda y cuadre balance === Σ(movimientos)", () => {
+    const txs = [
+      // Ingreso a cuenta bancaria: +100,000
+      {
+        id: "tx-inc",
+        type: "income",
+        amount: "100000.00",
+        status: "cleared",
+        accountId: "bank",
+        currency: "DOP",
+      },
+      // Gasto directo en banco: -20,000
+      {
+        id: "tx-exp-bank",
+        type: "expense",
+        amount: "20000.00",
+        status: "cleared",
+        accountId: "bank",
+        currency: "DOP",
+      },
+      // Consumo en Tarjeta 1: -15,000 (deuda negativa)
+      {
+        id: "tx-exp-tc1",
+        type: "expense",
+        amount: "15000.00",
+        status: "cleared",
+        accountId: "tc1",
+        currency: "DOP",
+      },
+      // Consumo en Tarjeta 2: -6,000 y luego pagada totalmente desde banco (+6,000 -> queda en 0.00)
+      {
+        id: "tx-exp-tc2",
+        type: "expense",
+        amount: "6000.00",
+        status: "cleared",
+        accountId: "tc2",
+        currency: "DOP",
+      },
+      {
+        id: "tx-pay-tc2",
+        type: "transfer",
+        amount: "6000.00",
+        status: "cleared",
+        accountId: "bank",
+        toAccountId: "tc2",
+        conceptType: "card_payment",
+        currency: "DOP",
+      },
+      // Pago de préstamo desde banco: -18,000 (capital puro)
+      {
+        id: "tx-loan",
+        type: "expense",
+        amount: "18000.00",
+        status: "cleared",
+        accountId: "bank",
+        conceptType: "loan_payment",
+        currency: "DOP",
+      },
+      // Ajuste contable neutro en banco: -500 (cuadra saldo pero no afecta P&L ni flujo)
+      {
+        id: "tx-adj",
+        type: "expense",
+        amount: "500.00",
+        status: "cleared",
+        accountId: "bank",
+        conceptType: "balance_adjustment",
+        currency: "DOP",
+      },
+    ];
+
+    // Derivar balances de cada cuenta estrictamente desde sus transacciones
+    const computeBal = (id: string) =>
+      txs.reduce((sum, tx) => sum + getSignedAmountForAccount(tx, id), 0);
+
+    const bankBal = computeBal("bank"); // 100,000 - 20,000 - 6,000 - 18,000 - 500 = 55,500
+    const tc1Bal = computeBal("tc1"); // -15,000 (deuda en negativo)
+    const tc2Bal = computeBal("tc2"); // -6,000 + 6,000 = 0 (pagada totalmente -> 0)
+
+    expect(bankBal).toBe(5550000);
+    expect(tc1Bal).toBe(-1500000);
+    expect(tc2Bal).toBe(0);
+
+    const accounts = [
+      { id: "bank", name: "BanReservas", type: "savings", balance: fromCents(bankBal), currency: "DOP" },
+      { id: "tc1", name: "Visa Amarilla", type: "credit", balance: fromCents(tc1Bal), creditLimit: "30000", currency: "DOP" },
+      { id: "tc2", name: "Visa Azul", type: "credit", balance: fromCents(tc2Bal), creditLimit: "12000", currency: "DOP" },
+    ];
+
+    // 1. Tarjeta 2 pagada totalmente => balance 0, deuda 0, disponible = límite (dinero del banco)
+    const tc2State = getCreditCardState(accounts[2]);
+    expect(tc2State.balanceCents).toBe(0);
+    expect(tc2State.debtCents).toBe(0);
+    expect(tc2State.availableCents).toBe(1200000);
+
+    // 2. Tarjeta 1 con deuda => balance -15,000, deuda 15,000, disponible = 15,000
+    const tc1State = getCreditCardState(accounts[1]);
+    expect(tc1State.balanceCents).toBe(-1500000);
+    expect(tc1State.debtCents).toBe(1500000);
+    expect(tc1State.availableCents).toBe(1500000);
+
+    // 3. Posición del hogar: dinero propio NO incluye límites bancarios; deuda resta del patrimonio
+    const pos = computeHouseholdPosition(accounts, [], txs, "DOP");
+    expect(pos.primary.ownCashCents).toBe(5550000);
+    expect(pos.primary.cardDebtCents).toBe(1500000);
+    expect(pos.primary.availableCreditCents).toBe(2700000);
+    expect(pos.primary.netWorthCents).toBe(5550000 - 1500000);
+
+    // 4. Métricas del periodo: P&L vs Flujo de Caja vs Pagos de Deuda
+    const period = computePeriodMetrics(txs, buildAccountsMap(accounts), "DOP");
+    expect(period.primary.pnlIncomeCents).toBe(10000000);
+    expect(period.primary.pnlExpenseCents).toBe(4100000); // 20,000 + 15,000 + 6,000 (sin pago TC ni capital préstamo ni ajuste)
+    expect(period.primary.debtPaymentsCents).toBe(2400000); // 18,000 préstamo + 6,000 pago TC
+    expect(period.primary.loanPrincipalPaidCents).toBe(1800000);
+    expect(period.primary.cardPaymentsCents).toBe(600000);
+    expect(period.primary.cashInCents).toBe(10000000);
+    expect(period.primary.cashOutCents).toBe(4400000); // 20,000 + 6,000 + 18,000 (salidas reales de banco)
+    expect(period.primary.netCashFlowCents).toBe(5600000); // 100,000 - 44,000
+  });
 });

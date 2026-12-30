@@ -14,22 +14,39 @@ import { format } from "date-fns";
 import { es } from "date-fns/locale";
 import { useToast } from "@/components/ui/ToastContext";
 import { getTransactions } from "@/lib/actions/transactions";
-import { getAccounts } from "@/lib/actions/entities";
+import {
+  getAccounts,
+  getAccountsAuditSummary,
+  getReconciliationHistory,
+  submitBankReconciliation,
+  type AccountAuditRow,
+} from "@/lib/actions/entities";
 import { getLoans } from "@/lib/actions/businesses-projects-loans";
 import { formatMoney } from "@/lib/geo";
 import { buildAccountsMap, computeHouseholdPosition, computePeriodMetrics } from "@/lib/finance/metrics";
 import { classifyTransaction } from "@/lib/finance/classify";
-import { centsToNumber } from "@/lib/finance/money";
+import { centsToNumber, isCreditAccountType } from "@/lib/finance/money";
 
-const PAST_RECONCILIATIONS: Array<{ id: string; accountName: string; date: Date; expected: number; actual: number; diff: number; status: string }> = [];
+interface ReconHistoryItem {
+  id: string;
+  accountName: string;
+  currency: string;
+  date: Date;
+  expected: number;
+  actual: number;
+  diff: number;
+  notes?: string | null;
+  status: string;
+}
 
 export function ReportsClient() {
   const toast = useToast();
   const [tab, setTab] = useState<"reports" | "reconciliation">("reports");
-  const [timeframe, setTimeframe] = useState<"month" | "quarter" | "year">("month");
+  const [timeframe, setTimeframe] = useState<"month" | "quarter" | "year" | "all">("all");
   const [transactions, setTransactions] = useState<any[]>([]);
   const [accounts, setAccounts] = useState<any[]>([]);
   const [loans, setLoans] = useState<any[]>([]);
+  const [auditRows, setAuditRows] = useState<AccountAuditRow[]>([]);
   const [loading, setLoading] = useState(true);
 
   // Reconciliation State
@@ -37,30 +54,53 @@ export function ReportsClient() {
   const [statementBalance, setStatementBalance] = useState("0");
   const [reconDate, setReconDate] = useState(format(new Date(), "yyyy-MM-dd"));
   const [reconNotes, setReconNotes] = useState("");
-  const [reconciliations, setReconciliations] = useState(PAST_RECONCILIATIONS);
+  const [applyAdjustment, setApplyAdjustment] = useState(true);
+  const [submittingRecon, setSubmittingRecon] = useState(false);
+  const [reconciliations, setReconciliations] = useState<ReconHistoryItem[]>([]);
   const [reconSuccess, setReconSuccess] = useState(false);
 
-  useEffect(() => {
-    async function loadData() {
-      try {
-        setLoading(true);
-        const [txs, accs, lns] = await Promise.all([
-          getTransactions({ perPage: 0 }),
-          getAccounts(),
-          getLoans().catch(() => []),
-        ]);
-        setTransactions(txs);
-        setAccounts(accs);
-        setLoans(lns || []);
-        if (accs.length > 0) {
-          setSelectedAccId(accs[0].id);
-        }
-      } catch (err) {
-        console.error(err);
-      } finally {
-        setLoading(false);
+  const loadData = async () => {
+    try {
+      setLoading(true);
+      const [txs, accs, lns, audits, history] = await Promise.all([
+        getTransactions({ perPage: 0 }),
+        getAccounts(),
+        getLoans().catch(() => []),
+        getAccountsAuditSummary().catch(() => []),
+        getReconciliationHistory().catch(() => []),
+      ]);
+      setTransactions(txs);
+      setAccounts(accs);
+      setLoans(lns || []);
+      setAuditRows(audits || []);
+      setReconciliations(
+        (history || []).map((h: any) => {
+          const diffNum = parseFloat(String(h.difference ?? "0"));
+          return {
+            id: h.id,
+            accountName: h.account?.name || "Cuenta",
+            currency: h.account?.currency || "DOP",
+            date: new Date(h.date),
+            expected: parseFloat(String(h.expectedBalance ?? "0")),
+            actual: parseFloat(String(h.actualBalance ?? "0")),
+            diff: diffNum,
+            notes: h.notes,
+            status: Math.abs(diffNum) < 0.01 ? "matched" : "adjusted",
+          };
+        })
+      );
+      if (accs.length > 0 && !selectedAccId) {
+        setSelectedAccId(accs[0].id);
+        setStatementBalance(String(parseFloat(accs[0].balance ?? "0")));
       }
+    } catch (err) {
+      console.error(err);
+    } finally {
+      setLoading(false);
     }
+  };
+
+  useEffect(() => {
     loadData();
   }, []);
 
@@ -68,16 +108,20 @@ export function ReportsClient() {
     return accounts.map(a => ({
       id: a.id,
       name: a.name,
+      type: a.type,
       expectedBalance: parseFloat(a.balance ?? "0"),
-      currency: a.currency ?? "USD",
+      currency: a.currency ?? "DOP",
+      creditLimit: a.creditLimit ? parseFloat(a.creditLimit) : null,
     }));
   }, [accounts]);
 
   const activeReconAccount = reconciliationAccounts.find(a => a.id === selectedAccId) || reconciliationAccounts[0] || {
     id: "none",
     name: "Sin cuentas",
+    type: "checking",
     expectedBalance: 0,
     currency: "DOP",
+    creditLimit: null,
   };
 
   const reportCurrency = accounts[0]?.currency || "DOP";
@@ -88,14 +132,26 @@ export function ReportsClient() {
     return formatMoney(n, curr);
   };
 
+  const scopedTransactions = useMemo(() => {
+    if (timeframe === "all") return transactions;
+    const now = new Date();
+    const start =
+      timeframe === "month"
+        ? new Date(now.getFullYear(), now.getMonth(), 1)
+        : timeframe === "quarter"
+          ? new Date(now.getFullYear(), now.getMonth() - 2, 1)
+          : new Date(now.getFullYear(), 0, 1);
+    return transactions.filter(t => new Date(t.date) >= start);
+  }, [transactions, timeframe]);
+
   const accountsMap = useMemo(() => buildAccountsMap(accounts), [accounts]);
   const position = useMemo(
     () => computeHouseholdPosition(accounts, loans, transactions, reportCurrency),
     [accounts, loans, transactions, reportCurrency]
   );
   const periodMetrics = useMemo(
-    () => computePeriodMetrics(transactions, accountsMap, reportCurrency),
-    [transactions, accountsMap, reportCurrency]
+    () => computePeriodMetrics(scopedTransactions, accountsMap, reportCurrency),
+    [scopedTransactions, accountsMap, reportCurrency]
   );
 
   const totalIncome = centsToNumber(periodMetrics.primary.pnlIncomeCents);
@@ -110,7 +166,7 @@ export function ReportsClient() {
   const categoryBreakdown = useMemo(() => {
     const catMap = new Map<string, { amount: number; color: string }>();
 
-    transactions.forEach(t => {
+    scopedTransactions.forEach(t => {
       if (t.status === "pending") return;
       const cls = classifyTransaction(t, accountsMap);
       if (cls.pnlExpenseCents <= 0) return;
@@ -129,12 +185,12 @@ export function ReportsClient() {
       percentage: total > 0 ? Math.round((info.amount / total) * 100) : 0,
       color: info.color,
     })).sort((a, b) => b.amount - a.amount);
-  }, [transactions, accountsMap]);
+  }, [scopedTransactions, accountsMap]);
 
   const monthlySeries = useMemo(() => {
     const monthMap = new Map<string, { ingresos: number; egresos: number; flujoCaja: number }>();
 
-    transactions.forEach(t => {
+    scopedTransactions.forEach(t => {
       if (t.status === "pending") return;
       const monthKey = format(new Date(t.date), "MMM yyyy", { locale: es });
       const current = monthMap.get(monthKey) || { ingresos: 0, egresos: 0, flujoCaja: 0 };
@@ -154,7 +210,7 @@ export function ReportsClient() {
       flujo: data.flujoCaja,
       patrimonio: currentNetWorth,
     }));
-  }, [transactions, accountsMap, position]);
+  }, [scopedTransactions, accountsMap, position]);
 
   // Export to Excel
   const exportExcel = async () => {
@@ -218,21 +274,41 @@ export function ReportsClient() {
     }
   };
 
-  const handleSaveReconciliation = (e: React.FormEvent) => {
+  const handleSaveReconciliation = async (e: React.FormEvent) => {
     e.preventDefault();
-    const newEntry = {
-      id: String(Date.now()),
-      accountName: activeReconAccount.name,
-      date: new Date(reconDate),
-      expected: activeReconAccount.expectedBalance,
-      actual: parseFloat(statementBalance),
-      diff: reconDifference,
-      status: isMatched ? "matched" : "adjusted",
-    };
-    setReconciliations(prev => [newEntry, ...prev]);
-    setReconSuccess(true);
-    toast.success("Conciliación bancaria guardada en el historial");
-    setTimeout(() => setReconSuccess(false), 3000);
+    if (!activeReconAccount || activeReconAccount.id === "none") return;
+    const parsedBal = parseFloat(statementBalance);
+    if (isNaN(parsedBal)) {
+      toast.error("Ingresa un saldo válido del extracto");
+      return;
+    }
+    setSubmittingRecon(true);
+    try {
+      const res = await submitBankReconciliation({
+        accountId: activeReconAccount.id,
+        statementBalance: parsedBal,
+        date: reconDate,
+        notes: reconNotes,
+        applyAdjustment: !isMatched && applyAdjustment,
+      });
+      if (!res.success) {
+        toast.error((res as any).error || "Error al guardar la conciliación");
+        return;
+      }
+      setReconSuccess(true);
+      toast.success(
+        !isMatched && applyAdjustment
+          ? "Conciliación guardada y ajuste contable aplicado en base de datos"
+          : "Conciliación bancaria guardada en el historial"
+      );
+      setReconNotes("");
+      await loadData();
+      setTimeout(() => setReconSuccess(false), 3000);
+    } catch (err: any) {
+      toast.error(err?.message || "Error al guardar la conciliación");
+    } finally {
+      setSubmittingRecon(false);
+    }
   };
 
   return (
@@ -254,19 +330,42 @@ export function ReportsClient() {
       </div>
 
       {/* Tabs */}
-      <div style={{ display: "flex", gap: "0.5rem", borderBottom: "1px solid var(--border-subtle)", paddingBottom: "0.5rem" }}>
-        <button
-          onClick={() => setTab("reports")}
-          className={`btn ${tab === "reports" ? "btn-primary" : "btn-ghost"}`}
-        >
-          <TrendingUp size={16} /> Reportes Financieros
-        </button>
-        <button
-          onClick={() => setTab("reconciliation")}
-          className={`btn ${tab === "reconciliation" ? "btn-primary" : "btn-ghost"}`}
-        >
-          <CheckCircle2 size={16} /> Módulo de Conciliación Bancaria
-        </button>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "0.75rem", borderBottom: "1px solid var(--border-subtle)", paddingBottom: "0.5rem" }}>
+        <div style={{ display: "flex", gap: "0.5rem" }}>
+          <button
+            onClick={() => setTab("reports")}
+            className={`btn ${tab === "reports" ? "btn-primary" : "btn-ghost"}`}
+          >
+            <TrendingUp size={16} /> Reportes Financieros
+          </button>
+          <button
+            onClick={() => setTab("reconciliation")}
+            className={`btn ${tab === "reconciliation" ? "btn-primary" : "btn-ghost"}`}
+          >
+            <CheckCircle2 size={16} /> Módulo de Conciliación Bancaria
+          </button>
+        </div>
+
+        {tab === "reports" && (
+          <div style={{ display: "flex", gap: "0.25rem", background: "var(--bg-active)", padding: "0.2rem", borderRadius: "var(--radius-md)" }}>
+            {[
+              { id: "month", label: "Este Mes" },
+              { id: "quarter", label: "Trimestre" },
+              { id: "year", label: "Año" },
+              { id: "all", label: "Todo" },
+            ].map(tf => (
+              <button
+                key={tf.id}
+                type="button"
+                onClick={() => setTimeframe(tf.id as any)}
+                className={`btn btn-sm ${timeframe === tf.id ? "btn-primary" : "btn-ghost"}`}
+                style={{ fontSize: "0.75rem", padding: "0.25rem 0.65rem" }}
+              >
+                {tf.label}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Tab 1: Financial Reports */}
@@ -394,12 +493,75 @@ export function ReportsClient() {
 
       {/* Tab 2: Bank Reconciliation */}
       {tab === "reconciliation" && (
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "1.5rem", alignItems: "start" }}>
+        <div style={{ display: "flex", flexDirection: "column", gap: "1.5rem" }}>
+          {/* Internal Audit Summary (Accounts vs Transactions) */}
+          <div className="card" style={{ padding: "1.25rem" }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "0.75rem", marginBottom: "1rem" }}>
+              <div>
+                <h3 style={{ fontSize: "1rem", fontWeight: 700, margin: 0 }}>Cuadre Interno: Saldos de Cuentas vs. Transacciones</h3>
+                <p style={{ fontSize: "0.78rem", color: "var(--text-muted)", margin: "0.2rem 0 0" }}>
+                  Verifica en tiempo real que cada cuenta coincida exactamente con la suma de sus movimientos registrados.
+                </p>
+              </div>
+              <button className="btn btn-secondary btn-sm" onClick={loadData} disabled={loading}>
+                <RefreshCw size={14} className={loading ? "animate-spin" : ""} /> Actualizar Auditoría
+              </button>
+            </div>
+            <div className="table-container" style={{ border: "none", borderRadius: 0 }}>
+              <table>
+                <thead>
+                  <tr>
+                    <th>Cuenta</th>
+                    <th>Tipo</th>
+                    <th style={{ textAlign: "right" }}>Saldo Guardado</th>
+                    <th style={{ textAlign: "right" }}>Calculado (Movs.)</th>
+                    <th style={{ textAlign: "right" }}>Diferencia</th>
+                    <th style={{ textAlign: "center" }}>Estado</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {auditRows.map(r => (
+                    <tr key={r.accountId}>
+                      <td style={{ fontWeight: 600 }}>{r.accountName}</td>
+                      <td style={{ fontSize: "0.78rem", color: "var(--text-secondary)" }}>
+                        {isCreditAccountType(r.accountType) ? "Tarjeta de Crédito" : r.accountType === "cash" ? "Efectivo" : r.accountType === "savings" ? "Ahorros" : "Corriente"}
+                      </td>
+                      <td style={{ textAlign: "right", fontWeight: 700, color: r.storedBalance < 0 ? "var(--color-expense)" : "var(--text-primary)" }}>
+                        {r.storedBalance < 0 ? `-${fmt(Math.abs(r.storedBalance), r.currency)}` : fmt(r.storedBalance, r.currency)}
+                      </td>
+                      <td style={{ textAlign: "right", color: "var(--text-secondary)" }}>
+                        {r.computedBalance < 0 ? `-${fmt(Math.abs(r.computedBalance), r.currency)}` : fmt(r.computedBalance, r.currency)}
+                      </td>
+                      <td style={{ textAlign: "right", fontWeight: 700, color: r.isReconciled ? "var(--color-income)" : "var(--color-expense)" }}>
+                        {r.difference === 0 ? fmt(0, r.currency) : `${r.difference > 0 ? "+" : "-"}${fmt(Math.abs(r.difference), r.currency)}`}
+                      </td>
+                      <td style={{ textAlign: "center" }}>
+                        <span
+                          style={{
+                            fontSize: "0.72rem",
+                            fontWeight: 700,
+                            padding: "0.18rem 0.5rem",
+                            borderRadius: 999,
+                            color: r.isReconciled ? "var(--color-income)" : "var(--color-expense)",
+                            background: r.isReconciled ? "var(--color-income-dim)" : "var(--color-expense-dim)",
+                          }}
+                        >
+                          {r.isReconciled ? `✓ Cuadrada (${r.txCount})` : "⚠ Descuadrada"}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(340px, 1fr))", gap: "1.5rem", alignItems: "start" }}>
           {/* Reconciliation Form */}
           <div className="card" style={{ display: "flex", flexDirection: "column", gap: "1.25rem" }}>
             <h3 style={{ fontSize: "1.0625rem", fontWeight: 700 }}>Nueva Conciliación Bancaria</h3>
             <p style={{ fontSize: "0.8125rem", color: "var(--text-muted)" }}>
-              Compara el saldo del sistema con el extracto bancario oficial para garantizar exactitud contable.
+              Compara el saldo del sistema con el extracto bancario oficial. En tarjetas de crédito usa <strong>0</strong> si está pagada totalmente o valor <strong>negativo</strong> (ej. -25983) si hay deuda.
             </p>
 
             <form onSubmit={handleSaveReconciliation} style={{ display: "flex", flexDirection: "column", gap: "1rem" }}>
@@ -415,23 +577,29 @@ export function ReportsClient() {
                   }}
                 >
                   {reconciliationAccounts.map(a => (
-                    <option key={a.id} value={a.id}>{a.name}</option>
+                    <option key={a.id} value={a.id}>
+                      {a.name} ({a.expectedBalance < 0 ? `-${fmt(Math.abs(a.expectedBalance), a.currency)}` : fmt(a.expectedBalance, a.currency)})
+                    </option>
                   ))}
                 </select>
               </div>
 
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0.75rem" }}>
                 <div className="form-group">
-                  <label className="label">Saldo en Sistema (Calculado)</label>
+                  <label className="label">Saldo en Sistema (Actual)</label>
                   <input
                     className="input"
                     disabled
-                    value={fmt(activeReconAccount.expectedBalance, activeReconAccount.currency || reportCurrency)}
-                    style={{ background: "var(--surface-3)", color: "var(--text-muted)", fontWeight: 700 }}
+                    value={activeReconAccount.expectedBalance < 0
+                      ? `-${fmt(Math.abs(activeReconAccount.expectedBalance), activeReconAccount.currency || reportCurrency)}`
+                      : fmt(activeReconAccount.expectedBalance, activeReconAccount.currency || reportCurrency)}
+                    style={{ background: "var(--surface-3)", color: activeReconAccount.expectedBalance < 0 ? "var(--color-expense)" : "var(--text-muted)", fontWeight: 700 }}
                   />
                 </div>
                 <div className="form-group">
-                  <label className="label">Saldo Extracto Bancario *</label>
+                  <label className="label">
+                    {isCreditAccountType(activeReconAccount.type) ? "Balance Real Tarjeta (0 o negativo) *" : "Saldo Extracto Bancario *"}
+                  </label>
                   <input
                     className="input"
                     type="number"
@@ -443,6 +611,14 @@ export function ReportsClient() {
                   />
                 </div>
               </div>
+
+              {isCreditAccountType(activeReconAccount.type) && (
+                <div style={{ display: "flex", gap: "0.5rem" }}>
+                  <button type="button" className="btn btn-secondary btn-sm" style={{ fontSize: "0.73rem" }} onClick={() => setStatementBalance("0")}>
+                    Tarjeta pagada totalmente (0.00)
+                  </button>
+                </div>
+              )}
 
               {/* Difference calculation badge */}
               <div
@@ -463,9 +639,23 @@ export function ReportsClient() {
                   </span>
                 </div>
                 <span style={{ fontSize: "1.125rem", fontWeight: 800, color: isMatched ? "var(--color-income)" : "var(--color-expense)" }}>
-                  {isMatched ? "$0.00" : `${reconDifference >= 0 ? "+" : ""}$${reconDifference.toFixed(2)}`}
+                  {isMatched ? fmt(0, activeReconAccount.currency) : `${reconDifference >= 0 ? "+" : "-"}${fmt(Math.abs(reconDifference), activeReconAccount.currency)}`}
                 </span>
               </div>
+
+              {!isMatched && (
+                <label style={{ display: "flex", alignItems: "flex-start", gap: "0.5rem", fontSize: "0.78rem", color: "var(--text-secondary)", cursor: "pointer", background: "var(--bg-active)", padding: "0.65rem 0.75rem", borderRadius: "var(--radius-sm)" }}>
+                  <input
+                    type="checkbox"
+                    checked={applyAdjustment}
+                    onChange={e => setApplyAdjustment(e.target.checked)}
+                    style={{ marginTop: 2 }}
+                  />
+                  <span>
+                    <strong>Generar Ajuste Contable automático</strong> (transacción <code>balance_adjustment</code> auditada para que el saldo de la cuenta coincida con el extracto y sus movimientos).
+                  </span>
+                </label>
+              )}
 
               <div className="form-group">
                 <label className="label">Fecha del extracto</label>
@@ -484,13 +674,13 @@ export function ReportsClient() {
                 />
               </div>
 
-              <button type="submit" className="btn btn-primary" style={{ marginTop: "0.5rem" }}>
-                <Check size={16} /> Guardar Registro de Conciliación
+              <button type="submit" className="btn btn-primary" style={{ marginTop: "0.5rem" }} disabled={submittingRecon}>
+                <Check size={16} /> {submittingRecon ? "Guardando..." : "Guardar Registro de Conciliación"}
               </button>
 
               {reconSuccess && (
                 <p style={{ color: "var(--color-income)", fontSize: "0.8125rem", textAlign: "center" }}>
-                  ¡Conciliación registrada exitosamente!
+                  ¡Conciliación registrada en base de datos!
                 </p>
               )}
             </form>
@@ -517,15 +707,21 @@ export function ReportsClient() {
                       display: "flex",
                       justifyContent: "space-between",
                       alignItems: "center",
+                      gap: "0.75rem",
                     }}
                   >
                     <div>
-                      <p style={{ fontWeight: 600, fontSize: "0.875rem" }}>{r.accountName}</p>
-                      <p style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}>
+                      <p style={{ fontWeight: 600, fontSize: "0.875rem", margin: 0 }}>{r.accountName}</p>
+                      <p style={{ fontSize: "0.75rem", color: "var(--text-muted)", margin: "0.15rem 0 0" }}>
                         {format(r.date, "dd MMMM yyyy", { locale: es })}
                       </p>
+                      {r.notes && (
+                        <p style={{ fontSize: "0.72rem", color: "var(--text-tertiary)", margin: "0.2rem 0 0" }}>
+                          {r.notes}
+                        </p>
+                      )}
                     </div>
-                    <div style={{ textAlign: "right" }}>
+                    <div style={{ textAlign: "right", flexShrink: 0 }}>
                       <span
                         style={{
                           fontSize: "0.75rem",
@@ -536,10 +732,10 @@ export function ReportsClient() {
                           borderRadius: 999,
                         }}
                       >
-                        {r.status === "matched" ? "Cuadrado" : `Ajustado (${r.diff >= 0 ? "+" : "-"}${fmt(Math.abs(r.diff), reportCurrency)})`}
+                        {r.status === "matched" ? "Cuadrado" : `Ajustado (${r.diff >= 0 ? "+" : "-"}${fmt(Math.abs(r.diff), r.currency)})`}
                       </span>
-                      <p style={{ fontSize: "0.8125rem", fontWeight: 700, marginTop: "0.25rem" }}>
-                        {fmt(r.actual, reportCurrency)}
+                      <p style={{ fontSize: "0.8125rem", fontWeight: 700, marginTop: "0.25rem", marginBottom: 0 }}>
+                        {r.actual < 0 ? `-${fmt(Math.abs(r.actual), r.currency)}` : fmt(r.actual, r.currency)}
                       </p>
                     </div>
                   </div>
@@ -547,6 +743,7 @@ export function ReportsClient() {
               )}
             </div>
           </div>
+        </div>
         </div>
       )}
     </div>

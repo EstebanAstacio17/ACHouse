@@ -1139,13 +1139,21 @@ export function LoansClient({
             <p style={{ fontSize: "1.5rem", fontWeight: 800, color: "var(--color-expense)" }}>{fmt(totalLoanDebt)}</p>
           </div>
           <div className="card" style={{ padding: "1.25rem" }}>
-            <p style={{ fontSize: "0.8125rem", color: "var(--text-secondary)", marginBottom: "0.25rem" }}>Deuda en Tarjetas</p>
-            <p style={{ fontSize: "1.5rem", fontWeight: 800, color: "var(--color-warning)" }}>{fmt(totalCardDebt)}</p>
-            {totalCardSurplus > 0 && (
-              <p style={{ fontSize: "0.72rem", color: "var(--color-income)", marginTop: 4, fontWeight: 600 }}>
-                Saldo a favor: {fmt(totalCardSurplus)}
-              </p>
-            )}
+            <p style={{ fontSize: "0.8125rem", color: "var(--text-secondary)", marginBottom: "0.25rem" }}>Balance en Tarjetas</p>
+            <p style={{ fontSize: "1.5rem", fontWeight: 800, color: totalCardDebt > 0 ? "var(--color-expense)" : "var(--color-income)" }}>
+              {totalCardDebt > 0
+                ? `-${fmt(totalCardDebt)}`
+                : totalCardSurplus > 0
+                  ? `+${fmt(totalCardSurplus)}`
+                  : fmt(0)}
+            </p>
+            <p style={{ fontSize: "0.72rem", color: totalCardDebt > 0 ? "var(--text-tertiary)" : "var(--color-income)", marginTop: 4, fontWeight: 600 }}>
+              {totalCardDebt > 0
+                ? (totalCardSurplus > 0 ? `Deuda en negativo · A favor: ${fmt(totalCardSurplus)}` : "Pasivo en negativo · dinero del banco")
+                : totalCardSurplus > 0
+                  ? "Saldo a favor por sobrepago"
+                  : "Todas pagadas totalmente (RD$ 0.00)"}
+            </p>
           </div>
           <div className="card" style={{ padding: "1.25rem" }}>
             <p style={{ fontSize: "0.8125rem", color: "var(--text-secondary)", marginBottom: "0.25rem" }}>Pasivo Total Combinado</p>
@@ -1340,19 +1348,19 @@ export function LoansClient({
                       <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.8125rem", marginBottom: "0.375rem", flexWrap: "wrap", gap: "0.25rem" }}>
                         {card.surplus > 0 ? (
                           <span style={{ color: "var(--color-income)", fontWeight: 700 }}>
-                            Saldo a favor: {fmt(card.surplus, card.currency)} (Al día)
+                            Balance: +{fmt(card.surplus, card.currency)} (Saldo a favor)
                           </span>
                         ) : card.balance === 0 ? (
                           <span style={{ color: "var(--color-income)", fontWeight: 700 }}>
-                            Al día · Deuda: {fmt(0, card.currency)}
+                            Balance: {fmt(0, card.currency)} (Pagada / Al día)
                           </span>
                         ) : (
                           <span style={{ color: "var(--text-secondary)" }}>
-                            Deuda actual: <strong style={{ color: "var(--color-expense)" }}>{fmt(card.balance, card.currency)}</strong>
+                            Balance (Deuda): <strong style={{ color: "var(--color-expense)" }}>-{fmt(card.balance, card.currency)}</strong>
                           </span>
                         )}
                         <span style={{ fontWeight: 700, color: isHighUtil ? "var(--color-expense)" : "var(--text-secondary)" }}>
-                          Disponible: {fmt(card.availableCredit, card.currency)}
+                          Disp. banco: {fmt(card.availableCredit, card.currency)}
                         </span>
                       </div>
                       <div className="progress-bar">

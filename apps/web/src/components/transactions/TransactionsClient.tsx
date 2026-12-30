@@ -16,8 +16,22 @@ import { useSafeBackdropClose } from "@/lib/useSafeBackdropClose";
 import { getTransactions, createTransaction, updateTransaction, deleteTransaction, confirmPendingTransaction } from "@/lib/actions/transactions";
 import { getAccounts, getCategories, getMembers } from "@/lib/actions/entities";
 import { getBusinessList } from "@/lib/actions/businesses-projects-loans";
-import { getAccountAvailableCents, isCreditAccountType, toCents } from "@/lib/finance/money";
+import { getAccountAvailableCents, getCreditCardState, isCreditAccountType, toCents } from "@/lib/finance/money";
 import { classifyTransaction } from "@/lib/finance/classify";
+
+function formatAccountOptionLabel(a: AccountOption, fallbackCurrency = "DOP"): string {
+  const curr = a.currency || fallbackCurrency;
+  if (isCreditAccountType(a.type)) {
+    const st = getCreditCardState({ balance: a.balance ?? 0, creditLimit: a.creditLimit ?? 0 });
+    const balLabel = st.debtCents > 0
+      ? `Deuda: -${formatMoney(st.debtCents / 100, curr)}`
+      : st.surplusCents > 0
+        ? `A favor: +${formatMoney(st.surplusCents / 100, curr)}`
+        : `Al día: ${formatMoney(0, curr)}`;
+    return `${a.name} (${balLabel} · Disp. banco: ${formatMoney(st.availableCents / 100, curr)})`;
+  }
+  return `${a.name} (Saldo: ${formatMoney(parseFloat(String(a.balance ?? 0)), curr)})`;
+}
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 export interface AccountOption {
@@ -159,18 +173,11 @@ function ConfirmCollectionModal({
                 onChange={e => setSelectedAccountId(e.target.value)}
                 required
               >
-                {accountsList.map(a => {
-                  const avail = getAccountAvailableCents({
-                    id: a.id, name: a.name, type: a.type || "checking",
-                    balance: a.balance ?? 0, creditLimit: a.creditLimit ?? 0,
-                  }) / 100;
-                  const lbl = isCreditAccountType(a.type) ? "Disp." : "Saldo";
-                  return (
-                    <option key={a.id} value={a.id}>
-                      {a.name} ({lbl}: {formatMoney(avail, a.currency || "DOP")})
-                    </option>
-                  );
-                })}
+                {accountsList.map(a => (
+                  <option key={a.id} value={a.id}>
+                    {formatAccountOptionLabel(a, transaction.currency || "DOP")}
+                  </option>
+                ))}
               </select>
             </div>
 
@@ -713,18 +720,11 @@ function TransactionModal({
                       Cuenta Origen *
                     </label>
                     <select className="input" value={form.accountId} onChange={e => set("accountId", e.target.value)}>
-                      {accountsList.map(a => {
-                        const avail = getAccountAvailableCents({
-                          id: a.id, name: a.name, type: a.type || "checking",
-                          balance: a.balance ?? 0, creditLimit: a.creditLimit ?? 0,
-                        }) / 100;
-                        const lbl = isCreditAccountType(a.type) ? "Disp." : "Saldo";
-                        return (
-                          <option key={a.id} value={a.id}>
-                            {a.name} ({lbl}: {formatMoney(avail, a.currency || householdCurrency)})
-                          </option>
-                        );
-                      })}
+                      {accountsList.map(a => (
+                        <option key={a.id} value={a.id}>
+                          {formatAccountOptionLabel(a, householdCurrency)}
+                        </option>
+                      ))}
                     </select>
                   </div>
                   <div className="form-group">
@@ -733,18 +733,11 @@ function TransactionModal({
                       Cuenta Destino *
                     </label>
                     <select className="input" value={form.toAccountId} onChange={e => set("toAccountId", e.target.value)}>
-                      {accountsList.map(a => {
-                        const avail = getAccountAvailableCents({
-                          id: a.id, name: a.name, type: a.type || "checking",
-                          balance: a.balance ?? 0, creditLimit: a.creditLimit ?? 0,
-                        }) / 100;
-                        const lbl = isCreditAccountType(a.type) ? "Disp." : "Saldo";
-                        return (
-                          <option key={a.id} value={a.id}>
-                            {a.name} ({lbl}: {formatMoney(avail, a.currency || householdCurrency)})
-                          </option>
-                        );
-                      })}
+                      {accountsList.map(a => (
+                        <option key={a.id} value={a.id}>
+                          {formatAccountOptionLabel(a, householdCurrency)}
+                        </option>
+                      ))}
                     </select>
                   </div>
                 </div>
@@ -863,7 +856,7 @@ function TransactionModal({
                     </label>
                     <select className="input" value={form.accountId} onChange={e => set("accountId", e.target.value)}>
                       {accountsList.map(a => (
-                        <option key={a.id} value={a.id}>{a.name}</option>
+                        <option key={a.id} value={a.id}>{formatAccountOptionLabel(a, householdCurrency)}</option>
                       ))}
                     </select>
                   </div>
@@ -900,6 +893,54 @@ function TransactionModal({
                     </select>
                   </div>
                 </div>
+
+                {/* Smart Card-Payment Guard: prevent recording a card payment as an expense on the card */}
+                {(() => {
+                  const selAcc = accountsList.find(a => a.id === form.accountId);
+                  const looksLikeCardPayment = /abono|pago\s*(de\s*)?(tarj|tc|visa|master|amex)/i.test(form.description || "");
+                  if (!selAcc || !isCreditAccountType(selAcc.type) || !looksLikeCardPayment) return null;
+                  const firstAsset = accountsList.find(a => !isCreditAccountType(a.type));
+                  return (
+                    <div
+                      style={{
+                        background: "var(--color-warning-dim)",
+                        border: "1px solid var(--color-warning)",
+                        borderRadius: "var(--radius-md)",
+                        padding: "0.75rem 0.875rem",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: "0.5rem",
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "flex-start", gap: "0.5rem", fontSize: "0.78rem", color: "var(--text-primary)" }}>
+                        <AlertCircle size={16} color="var(--color-warning)" style={{ flexShrink: 0, marginTop: 1 }} />
+                        <span>
+                          <strong>¿Estás pagando o abonando a "{selAcc.name}"?</strong> Si lo registras como <em>{form.type === "expense" ? "Egreso" : "Ingreso"}</em> sobre la tarjeta, <strong>{form.type === "expense" ? "aumentará la deuda en vez de rebajarla" : "no rebajará el dinero de tu cuenta bancaria"}</strong>. Los pagos a tarjetas deben registrarse como <strong>Transferencia</strong> desde tu banco/efectivo hacia la tarjeta.
+                        </span>
+                      </div>
+                      {firstAsset && (
+                        <div>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-primary"
+                            style={{ background: "var(--color-warning)", borderColor: "var(--color-warning)", color: "#fff", fontSize: "0.75rem" }}
+                            onClick={() => {
+                              setForm(prev => ({
+                                ...prev,
+                                type: "transfer",
+                                accountId: firstAsset.id,
+                                toAccountId: selAcc.id,
+                                conceptType: "card_payment",
+                              }));
+                            }}
+                          >
+                            <ArrowLeftRight size={13} /> Cambiar a Transferencia (Pago de Tarjeta)
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {/* Income / Expense: Member and Business */}
                 <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0.75rem" }}>
@@ -1229,6 +1270,10 @@ export function TransactionsClient({
       if (bizParam) {
         setFilterBusiness(bizParam);
       }
+      const accParam = params.get("account");
+      if (accParam) {
+        setFilterAccount(accParam);
+      }
       const statusParam = params.get("status");
       if (statusParam) {
         setFilterStatus(statusParam);
@@ -1388,7 +1433,12 @@ export function TransactionsClient({
         tx.account.name.toLowerCase().includes(search.toLowerCase());
 
       const matchType = filterType === "all" || tx.type === filterType;
-      const matchAccount = filterAccount === "all" || tx.account.name === filterAccount;
+      const matchAccount =
+        filterAccount === "all" ||
+        tx.account.id === filterAccount ||
+        tx.toAccount?.id === filterAccount ||
+        tx.account.name === filterAccount ||
+        tx.toAccount?.name === filterAccount;
       const matchCategory = filterCategory === "all" || (tx.category && tx.category.name === filterCategory);
       const matchBusiness =
         filterBusiness === "all" ||
@@ -1434,15 +1484,63 @@ export function TransactionsClient({
     };
   }, [transactionsList]);
 
+  const selectedAccountSummary = useMemo(() => {
+    if (filterAccount === "all") return null;
+    const acc = accountsList.find(a => a.id === filterAccount || a.name === filterAccount);
+    if (!acc) return null;
+    let computedCents = 0;
+    let totalCount = 0;
+    for (const t of transactionsList) {
+      if (t.status === "pending") continue;
+      if (t.conceptType === "intercompany" && (t.type !== "transfer" || !t.toAccount?.id)) continue;
+      const amtCents = Math.abs(toCents(t.amount));
+      let delta = 0;
+      if (t.account?.id === acc.id) {
+        if (t.type === "income") delta += amtCents;
+        else if (t.type === "expense" || t.type === "transfer") delta -= amtCents;
+      }
+      if (t.type === "transfer" && t.toAccount?.id === acc.id) {
+        delta += amtCents;
+      }
+      if (delta !== 0) {
+        computedCents += delta;
+        totalCount += 1;
+      }
+    }
+    const storedCents = toCents(acc.balance ?? 0);
+    const diffCents = storedCents - computedCents;
+    return {
+      account: acc,
+      stored: storedCents / 100,
+      computed: computedCents / 100,
+      diff: diffCents / 100,
+      isReconciled: diffCents === 0,
+      totalCount,
+    };
+  }, [filterAccount, accountsList, transactionsList]);
+
   const totals = useMemo(() => {
     const accMap = new Map(accountsList.map(a => [a.id, { id: a.id, name: a.name, type: a.type || "checking", balance: a.balance ?? 0, creditLimit: a.creditLimit ?? 0 }]));
+    const primaryCurr = (householdCurrency || "DOP").toUpperCase();
     let incomeCents = 0;
     let expenseCents = 0;
+    let assetExpenseCents = 0;
+    let creditExpenseCents = 0;
     let pendingCents = 0;
     let debtPayCents = 0;
+    let loanPayCents = 0;
+    let cardPayCents = 0;
+    let cashInCents = 0;
+    let cashOutCents = 0;
+    let otherCurrencyCount = 0;
+
     for (const t of filtered) {
       if (t.status === "pending") {
         if (t.type === "income") pendingCents += toCents(t.amount);
+        continue;
+      }
+      if ((t.currency || primaryCurr).toUpperCase() !== primaryCurr) {
+        otherCurrencyCount += 1;
         continue;
       }
       const cls = classifyTransaction(
@@ -1459,15 +1557,41 @@ export function TransactionsClient({
       );
       incomeCents += cls.pnlIncomeCents;
       expenseCents += cls.pnlExpenseCents;
-      if (cls.nature === "debt_payment") debtPayCents += cls.principalPaidCents;
+      cashInCents += cls.cashInCents;
+      cashOutCents += cls.cashOutCents;
+
+      if (cls.nature === "expense") {
+        const fromAcc = accMap.get(t.account?.id || "");
+        if (isCreditAccountType(fromAcc?.type)) {
+          creditExpenseCents += cls.pnlExpenseCents;
+        } else {
+          assetExpenseCents += cls.pnlExpenseCents;
+        }
+      } else if (cls.nature === "debt_payment") {
+        debtPayCents += cls.principalPaidCents;
+        if ((t.conceptType || "") === "loan_payment") {
+          loanPayCents += cls.principalPaidCents;
+        } else {
+          cardPayCents += cls.principalPaidCents;
+        }
+      }
     }
     return {
       income: incomeCents / 100,
       expense: expenseCents / 100,
+      assetExpense: assetExpenseCents / 100,
+      creditExpense: creditExpenseCents / 100,
       pending: pendingCents / 100,
       debtPayments: debtPayCents / 100,
+      loanPayments: loanPayCents / 100,
+      cardPayments: cardPayCents / 100,
+      cashIn: cashInCents / 100,
+      cashOut: cashOutCents / 100,
+      netCashFlow: (cashInCents - cashOutCents) / 100,
+      pnlNet: (incomeCents - expenseCents) / 100,
+      otherCurrencyCount,
     };
-  }, [filtered, accountsList]);
+  }, [filtered, accountsList, householdCurrency]);
 
   const refreshAccountsAndTxs = async () => {
     try {
@@ -1794,15 +1918,41 @@ export function TransactionsClient({
         </div>
 
         {/* Summary Cards */}
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: "1rem" }}>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))", gap: "1rem" }}>
           {[
             {
-              label: dateFilterMode === "month" ? (isCurrentMonth ? "Ingresos del Mes" : `Ingresos (${MONTH_SHORT[selectedMonth]})`) : "Ingresos Recibidos",
+              label: dateFilterMode === "month" ? (isCurrentMonth ? "Ingresos del Mes" : `Ingresos (${MONTH_SHORT[selectedMonth]})`) : "Ingresos (P&L)",
               value: fmt(totals.income, householdCurrency),
               color: "var(--color-income)",
               bg: "var(--color-income-dim)",
               icon: ArrowUpCircle,
               sub: dateFilterMode === "month" ? (isCurrentMonth ? "Mes en curso" : `${MONTH_FULL[selectedMonth]} ${selectedYear}`) : "Efectivo y depositado",
+            },
+            {
+              label: dateFilterMode === "month" ? (isCurrentMonth ? "Gastos del Mes (P&L)" : `Gastos (${MONTH_SHORT[selectedMonth]})`) : "Gastos (P&L)",
+              value: fmt(totals.expense, householdCurrency),
+              color: "var(--color-expense)",
+              bg: "var(--color-expense-dim)",
+              icon: ArrowDownCircle,
+              sub: totals.creditExpense > 0
+                ? `Efectivo/Banco: ${fmt(totals.assetExpense, householdCurrency)} · Tarjeta: ${fmt(totals.creditExpense, householdCurrency)}`
+                : "Consumos reales (sin duplicar pagos TC)",
+            },
+            {
+              label: dateFilterMode === "month" ? "Pagos de Deuda" : "Pagos de Deuda (Total)",
+              value: fmt(totals.debtPayments, householdCurrency),
+              color: "var(--color-warning)",
+              bg: "var(--color-warning-dim)",
+              icon: Banknote,
+              sub: `Préstamos: ${fmt(totals.loanPayments, householdCurrency)} · Tarjetas: ${fmt(totals.cardPayments, householdCurrency)}`,
+            },
+            {
+              label: dateFilterMode === "month" ? "Flujo Neto de Caja" : "Flujo Neto de Caja",
+              value: (totals.netCashFlow >= 0 ? "+" : "-") + fmt(Math.abs(totals.netCashFlow), householdCurrency),
+              color: totals.netCashFlow >= 0 ? "var(--color-income)" : "var(--color-expense)",
+              bg: totals.netCashFlow >= 0 ? "var(--color-income-dim)" : "var(--color-expense-dim)",
+              icon: ArrowLeftRight,
+              sub: `Salidas de caja: ${fmt(totals.cashOut, householdCurrency)} (Gastos + Deuda)`,
             },
             {
               label: "Por Cobrar",
@@ -1823,22 +1973,6 @@ export function TransactionsClient({
               sub: `${payableStats.count} obligación${payableStats.count === 1 ? "" : "es"} pendiente${payableStats.count === 1 ? "" : "s"}`,
               badgeAction: () => { setFilterStatus(filterStatus === "pending" && filterType === "expense" ? "all" : "pending"); setFilterType(filterStatus === "pending" && filterType === "expense" ? "all" : "expense"); setPage(1); },
               badgeActive: filterStatus === "pending" && filterType === "expense",
-            },
-            {
-              label: dateFilterMode === "month" ? (isCurrentMonth ? "Gastos del Mes" : `Gastos (${MONTH_SHORT[selectedMonth]})`) : "Total Egresos",
-              value: fmt(totals.expense, householdCurrency),
-              color: "var(--color-expense)",
-              bg: "var(--color-expense-dim)",
-              icon: ArrowDownCircle,
-              sub: dateFilterMode === "month" ? (isCurrentMonth ? "Mes en curso" : `${MONTH_FULL[selectedMonth]} ${selectedYear}`) : "Gastos y pagos",
-            },
-            {
-              label: dateFilterMode === "month" ? "Flujo Neto del Mes" : "Balance Neto Real",
-              value: ((totals.income - totals.expense) >= 0 ? "+" : "-") + fmt(Math.abs(totals.income - totals.expense), householdCurrency),
-              color: (totals.income - totals.expense) >= 0 ? "var(--color-income)" : "var(--color-expense)",
-              bg: (totals.income - totals.expense) >= 0 ? "var(--color-income-dim)" : "var(--color-expense-dim)",
-              icon: ArrowLeftRight,
-              sub: "Recibido − Pagado",
             },
           ].map(card => (
             <div
@@ -1965,6 +2099,24 @@ export function TransactionsClient({
             </button>
           </div>
 
+          {/* Account Filter */}
+          {accountsList.length > 0 && (
+            <div style={{ display: "flex", alignItems: "center", gap: "0.375rem" }}>
+              <CreditCard size={14} style={{ color: "var(--text-muted)" }} />
+              <select
+                className="input"
+                style={{ width: "auto", fontSize: "0.75rem", padding: "0.35rem 0.6rem" }}
+                value={filterAccount}
+                onChange={e => { setFilterAccount(e.target.value); setPage(1); }}
+              >
+                <option value="all">Todas las cuentas</option>
+                {accountsList.map(a => (
+                  <option key={a.id} value={a.id}>{a.name}</option>
+                ))}
+              </select>
+            </div>
+          )}
+
           {/* Business Filter */}
           {businessesList.length > 0 && (
             <div style={{ display: "flex", alignItems: "center", gap: "0.375rem" }}>
@@ -2032,8 +2184,101 @@ export function TransactionsClient({
             <option value="labor">👷 Mano de Obra</option>
             <option value="profit_draw">🏦 Retiro de Ganancias</option>
             <option value="operational_expense">📦 Gasto Operativo</option>
+            <option value="card_payment">💳 Pago de Tarjeta</option>
+            <option value="loan_payment">🏦 Pago de Préstamo</option>
+            <option value="balance_adjustment">⚖️ Ajuste Contable</option>
+            <option value="opening_balance">📌 Saldo de Apertura</option>
           </select>
         </div>
+
+        {/* Non-primary currency alert */}
+        {totals.otherCurrencyCount > 0 && (
+          <div
+            style={{
+              background: "var(--color-warning-dim)",
+              border: "1px solid rgba(245, 158, 11, 0.35)",
+              borderRadius: "var(--radius-md)",
+              padding: "0.6rem 0.9rem",
+              fontSize: "0.78rem",
+              color: "var(--color-warning)",
+              display: "flex",
+              alignItems: "center",
+              gap: "0.5rem",
+            }}
+          >
+            <AlertCircle size={15} />
+            <span>
+              Hay <strong>{totals.otherCurrencyCount}</strong> movimiento{totals.otherCurrencyCount === 1 ? "" : "s"} en otra moneda distinta de {householdCurrency} que no se suman en las tarjetas de {householdCurrency}.
+            </span>
+          </div>
+        )}
+
+        {/* Selected Account Reconciliation Strip */}
+        {selectedAccountSummary && (
+          <div
+            className="card"
+            style={{
+              padding: "0.875rem 1.125rem",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              flexWrap: "wrap",
+              gap: "0.75rem",
+              border: selectedAccountSummary.isReconciled
+                ? "1px solid rgba(34, 197, 94, 0.35)"
+                : "1px solid rgba(239, 68, 68, 0.45)",
+              background: selectedAccountSummary.isReconciled
+                ? "var(--color-income-dim)"
+                : "var(--color-expense-dim)",
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: "0.625rem", flexWrap: "wrap" }}>
+              {selectedAccountSummary.isReconciled ? (
+                <CheckCircle2 size={18} color="var(--color-income)" />
+              ) : (
+                <AlertCircle size={18} color="var(--color-expense)" />
+              )}
+              <div style={{ fontSize: "0.8125rem" }}>
+                <strong>{selectedAccountSummary.account.name}</strong>:{" "}
+                Balance guardado{" "}
+                <strong style={{ color: selectedAccountSummary.stored < 0 ? "var(--color-expense)" : "var(--text-primary)" }}>
+                  {selectedAccountSummary.stored < 0
+                    ? `-${fmt(Math.abs(selectedAccountSummary.stored), selectedAccountSummary.account.currency)}`
+                    : fmt(selectedAccountSummary.stored, selectedAccountSummary.account.currency)}
+                </strong>{" "}
+                · Calculado ({selectedAccountSummary.totalCount} mov. históricos):{" "}
+                <strong>
+                  {selectedAccountSummary.computed < 0
+                    ? `-${fmt(Math.abs(selectedAccountSummary.computed), selectedAccountSummary.account.currency)}`
+                    : fmt(selectedAccountSummary.computed, selectedAccountSummary.account.currency)}
+                </strong>
+                {!selectedAccountSummary.isReconciled && (
+                  <span style={{ color: "var(--color-expense)", fontWeight: 700, marginLeft: 8 }}>
+                    (Descuadre: {selectedAccountSummary.diff >= 0 ? "+" : "-"}{fmt(Math.abs(selectedAccountSummary.diff), selectedAccountSummary.account.currency)})
+                  </span>
+                )}
+              </div>
+            </div>
+            <div style={{ display: "flex", gap: "0.5rem" }}>
+              {dateFilterMode !== "all" && (
+                <button
+                  className="btn btn-sm btn-secondary"
+                  style={{ fontSize: "0.73rem" }}
+                  onClick={() => { setDateFilterMode("all"); setPage(1); }}
+                >
+                  Ver todo el historial
+                </button>
+              )}
+              <button
+                className="btn btn-sm btn-ghost"
+                style={{ fontSize: "0.73rem" }}
+                onClick={() => { setFilterAccount("all"); setPage(1); }}
+              >
+                <X size={13} /> Quitar filtro
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Table or Empty State */}
         {transactionsList.length === 0 ? (
@@ -2275,6 +2520,29 @@ export function TransactionsClient({
                         {(() => {
                           const isAdjustment = tx.conceptType === "opening_balance" || tx.conceptType === "balance_adjustment" || tx.conceptType === "intercompany";
                           const isCardPay = tx.conceptType === "card_payment" || (tx.type === "transfer" && tx.description.toLowerCase().includes("pago tarjeta"));
+                          const filteredAccId = selectedAccountSummary?.account.id;
+                          if (filteredAccId) {
+                            let signedDir: 1 | -1 | 0 = 0;
+                            if (tx.type === "income" && tx.account?.id === filteredAccId) signedDir = 1;
+                            else if (tx.type === "expense" && tx.account?.id === filteredAccId) signedDir = -1;
+                            else if (tx.type === "transfer") {
+                              if (tx.toAccount?.id === filteredAccId) signedDir = 1;
+                              else if (tx.account?.id === filteredAccId) signedDir = -1;
+                            }
+                            const color = isPending
+                              ? "var(--color-warning)"
+                              : signedDir > 0
+                                ? "var(--color-income)"
+                                : signedDir < 0
+                                  ? "var(--color-expense)"
+                                  : "var(--text-secondary)";
+                            const sign = signedDir > 0 ? "+" : signedDir < 0 ? "-" : "";
+                            return (
+                              <span style={{ fontWeight: 700, fontSize: "0.9375rem", color }}>
+                                {sign}{fmt(Math.abs(parseFloat(tx.amount)), tx.currency || householdCurrency || "DOP")}
+                              </span>
+                            );
+                          }
                           const isOutflow = tx.type === "expense" || isCardPay;
                           const color = isAdjustment
                             ? "var(--text-secondary)"
