@@ -1,14 +1,15 @@
 import type { Metadata, Viewport } from "next";
-import { Plus_Jakarta_Sans } from "next/font/google";
+import localFont from "next/font/local";
 import { ClerkProvider } from "@clerk/nextjs";
 import { ToastProvider } from "@/components/ui/ToastContext";
 import "./globals.css";
 
-const jakarta = Plus_Jakarta_Sans({
-  subsets: ["latin"],
+const jakarta = localFont({
+  src: "./fonts/plus-jakarta-sans-latin.woff2",
   variable: "--font-jakarta",
   display: "swap",
-  weight: ["400", "500", "600", "700", "800"],
+  weight: "200 800",
+  style: "normal",
 });
 
 export const metadata: Metadata = {
@@ -57,7 +58,7 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   const content = (
-    <html lang="es" suppressHydrationWarning>
+    <html lang="es" className={jakarta.variable} suppressHydrationWarning>
       <head>
         <script
           dangerouslySetInnerHTML={{
@@ -65,7 +66,7 @@ export default function RootLayout({
           }}
         />
       </head>
-      <body className={jakarta.variable}>
+      <body>
         <ToastProvider>
           {children}
         </ToastProvider>
@@ -84,7 +85,7 @@ export default function RootLayout({
         variables: {
           colorPrimary: "#4285F4",
           borderRadius: "10px",
-          fontFamily: "Plus Jakarta Sans, Inter, sans-serif",
+          fontFamily: "var(--font-jakarta), 'Plus Jakarta Sans', Inter, sans-serif",
         },
       }}
     >
